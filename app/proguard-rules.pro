@@ -1,0 +1,1 @@
+-keep class com.dhakaflix.app.data.model.** { *; }
