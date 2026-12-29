@@ -547,7 +547,7 @@ private fun DetailScreen(
                 )
                 IconButton(
                     onClick = onBack,
-                    modifier = Modifier.align(Alignment.TopStart).padding(12.dp)
+                    modifier = Modifier.align(Alignment.TopStart).statusBarsPadding().padding(12.dp)
                 ) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White)
                 }

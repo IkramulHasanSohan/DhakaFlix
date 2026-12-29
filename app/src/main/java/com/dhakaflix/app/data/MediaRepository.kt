@@ -35,6 +35,7 @@ class MediaRepository(
 ) {
     private val indexMutex = Mutex()
     private val crawlSemaphore = Semaphore(6)
+    private val tmdbSemaphore = Semaphore(4)
 
     private val _indexProgress = MutableStateFlow(IndexProgress())
     val indexProgress: StateFlow<IndexProgress> = _indexProgress.asStateFlow()
@@ -70,11 +71,21 @@ class MediaRepository(
 
     /**
      * Loads the newest items for a category row on the Home screen.
-     * For year-bucketed DhakaFlix categories (e.g. (2026), (2025)), drills into
-     * the newest year folders automatically and sorts by modified timestamp.
+     * - For year-bucketed DhakaFlix categories (e.g. (2026), (2025)), drills into
+     *   the newest year folders automatically and sorts by modified timestamp.
+     * - For alphabet/sub-category bucketed categories (e.g. TV & Web Series with
+     *   A-L, M-R, S-Z subfolders), drills into all subfolders in parallel, combines
+     *   every title across them, and returns the most recently uploaded/updated items.
      */
     suspend fun loadCategoryPreview(category: CategoryConfig, limit: Int = 18): List<MediaItem> {
         val topEntries = h5aiClient.listDirectory(category.url)
+            .filter { entry ->
+                if (entry.isDirectory) {
+                    !TitleParser.isNonMediaFolder(entry.name) && !TitleParser.isSeasonFolder(entry.name)
+                } else {
+                    TitleParser.isVideoFile(entry.name)
+                }
+            }
         if (topEntries.isEmpty()) return emptyList()
 
         val rawItems: List<RemoteEntry> = if (category.hasYearFolders) {
@@ -86,16 +97,22 @@ class MediaRepository(
                 val collected = mutableListOf<RemoteEntry>()
                 for (yearFolder in yearFolders.take(2)) {
                     val children = h5aiClient.listDirectory(yearFolder.fullUrl)
-                        .sortedByDescending { it.modifiedMillis }
+                        .filter { entry ->
+                            if (entry.isDirectory) !TitleParser.isNonMediaFolder(entry.name)
+                            else TitleParser.isVideoFile(entry.name)
+                        }
                     collected += children
                     if (collected.size >= limit) break
                 }
-                collected.take(limit)
+                collected
+                    .distinctBy { TitleParser.normalizeUrlForComparison(it.fullUrl) }
+                    .sortedByDescending { it.modifiedMillis }
+                    .take(limit)
             } else {
-                topEntries.sortedByDescending { it.modifiedMillis }.take(limit)
+                collectPreviewFromBucketsOrDirect(topEntries, category, limit)
             }
         } else {
-            topEntries.sortedByDescending { it.modifiedMillis }.take(limit)
+            collectPreviewFromBucketsOrDirect(topEntries, category, limit)
         }
 
         // Persist preview items into the search catalog so they are immediately searchable
@@ -119,14 +136,113 @@ class MediaRepository(
             runCatching { db.catalogDao().upsertAll(entities) }
         }
 
-        return rawItems.map { entry ->
-            toMediaItem(
-                entry = entry,
-                categoryId = category.id,
-                categoryTitle = category.title,
-                mediaType = category.mediaType
-            )
+        return coroutineScope {
+            rawItems.map { entry ->
+                async {
+                    toMediaItem(
+                        entry = entry,
+                        categoryId = category.id,
+                        categoryTitle = category.title,
+                        mediaType = category.mediaType
+                    )
+                }
+            }.awaitAll()
         }
+    }
+
+    private suspend fun collectPreviewFromBucketsOrDirect(
+        topEntries: List<RemoteEntry>,
+        category: CategoryConfig,
+        limit: Int
+    ): List<RemoteEntry> {
+        val bucketFolders = mutableListOf<RemoteEntry>()
+        val directEntries = mutableListOf<RemoteEntry>()
+
+        for (entry in topEntries) {
+            if (entry.isDirectory &&
+                TitleParser.isCandidateBucketFolder(entry.name, depth = 0, categoryHasYearFolders = category.hasYearFolders)
+            ) {
+                bucketFolders += entry
+            } else {
+                directEntries += entry
+            }
+        }
+
+        if (bucketFolders.isEmpty()) {
+            return directEntries
+                .distinctBy { TitleParser.normalizeUrlForComparison(it.fullUrl) }
+                .sortedByDescending { it.modifiedMillis }
+                .take(limit)
+        }
+
+        val expandedFromBuckets = coroutineScope {
+            bucketFolders.map { bucket ->
+                async { expandPreviewBucket(bucket, category, depth = 1) }
+            }.awaitAll().flatten()
+        }
+
+        val combined = directEntries + expandedFromBuckets
+        return combined
+            .distinctBy { TitleParser.normalizeUrlForComparison(it.fullUrl) }
+            .sortedByDescending { it.modifiedMillis }
+            .take(limit)
+    }
+
+    private suspend fun expandPreviewBucket(
+        bucket: RemoteEntry,
+        category: CategoryConfig,
+        depth: Int
+    ): List<RemoteEntry> {
+        val children = crawlSemaphore.withPermit {
+            runCatching { h5aiClient.listDirectory(bucket.fullUrl) }.getOrDefault(emptyList())
+        }
+        if (children.isEmpty()) return emptyList()
+
+        val childVideos = children.count { !it.isDirectory && TitleParser.isVideoFile(it.name) }
+        val childDirs = children.filter { it.isDirectory && !TitleParser.isNonMediaFolder(it.name) }
+        val seasonDirs = childDirs.count { TitleParser.isSeasonFolder(it.name) }
+        val isSingleTitle =
+            (childVideos > 0 && childDirs.isEmpty()) ||
+                (seasonDirs > 0 && seasonDirs * 2 >= childDirs.size)
+
+        if (isSingleTitle) {
+            return listOf(bucket)
+        }
+
+        val validChildren = children.filter { entry ->
+            if (entry.isDirectory) {
+                !TitleParser.isNonMediaFolder(entry.name) && !TitleParser.isSeasonFolder(entry.name)
+            } else {
+                TitleParser.isVideoFile(entry.name)
+            }
+        }
+
+        if (depth >= MAX_CRAWL_DEPTH) {
+            return validChildren
+        }
+
+        val nestedBuckets = mutableListOf<RemoteEntry>()
+        val directItems = mutableListOf<RemoteEntry>()
+        for (child in validChildren) {
+            if (child.isDirectory &&
+                TitleParser.isCandidateBucketFolder(child.name, depth = depth, categoryHasYearFolders = category.hasYearFolders)
+            ) {
+                nestedBuckets += child
+            } else {
+                directItems += child
+            }
+        }
+
+        if (nestedBuckets.isEmpty()) {
+            return directItems
+        }
+
+        val expandedNested = coroutineScope {
+            nestedBuckets.map { nested ->
+                async { expandPreviewBucket(nested, category, depth = depth + 1) }
+            }.awaitAll().flatten()
+        }
+        return directItems + expandedNested
     }
 
     suspend fun listDirectory(url: String): List<RemoteEntry> =
@@ -682,15 +798,17 @@ class MediaRepository(
         return coroutineScope {
             dirsToInspect.map { subDir ->
                 async {
-                    val subEntries = runCatching { h5aiClient.listDirectory(subDir.fullUrl) }
-                        .getOrDefault(emptyList())
+                    val subEntries = crawlSemaphore.withPermit {
+                        runCatching { h5aiClient.listDirectory(subDir.fullUrl) }.getOrDefault(emptyList())
+                    }
                     val subSubs = subEntries
                         .filter { !it.isDirectory && TitleParser.isSubtitleFile(it.name) }
                         .map { it.fullUrl }
-                    subEntries
+                    val directVideos = subEntries
                         .filter { !it.isDirectory && TitleParser.isVideoFile(it.name) }
                         .sortedBy { it.name }
-                        .map { v ->
+                    if (directVideos.isNotEmpty()) {
+                        directVideos.map { v ->
                             PlayableFile(
                                 name = "${subDir.name} / ${v.name}",
                                 url = v.fullUrl,
@@ -698,6 +816,29 @@ class MediaRepository(
                                 subtitleUrls = subSubs
                             )
                         }
+                    } else {
+                        // Support an extra nested subfolder (e.g., Season 01 / 1080p / S01E01.mkv)
+                        val nestedDir = subEntries.firstOrNull {
+                            it.isDirectory && !TitleParser.isNonMediaFolder(it.name)
+                        } ?: return@async emptyList()
+                        val nestedEntries = crawlSemaphore.withPermit {
+                            runCatching { h5aiClient.listDirectory(nestedDir.fullUrl) }.getOrDefault(emptyList())
+                        }
+                        val nestedSubs = nestedEntries
+                            .filter { !it.isDirectory && TitleParser.isSubtitleFile(it.name) }
+                            .map { it.fullUrl }
+                        nestedEntries
+                            .filter { !it.isDirectory && TitleParser.isVideoFile(it.name) }
+                            .sortedBy { it.name }
+                            .map { v ->
+                                PlayableFile(
+                                    name = "${subDir.name} / ${nestedDir.name} / ${v.name}",
+                                    url = v.fullUrl,
+                                    sizeBytes = v.sizeBytes,
+                                    subtitleUrls = nestedSubs.ifEmpty { subSubs }
+                                )
+                            }
+                    }
                 }
             }.awaitAll().flatten()
         }
@@ -718,8 +859,9 @@ class MediaRepository(
         val apiKey = settings.tmdbApiKey
         if (apiKey.isBlank()) return item
 
-        val tmdb = tmdbClient.searchMetadata(apiKey, item.title, item.year, item.mediaType)
-            ?: return item
+        val tmdb = tmdbSemaphore.withPermit {
+            tmdbClient.searchMetadata(apiKey, item.title, item.year, item.mediaType)
+        } ?: return item
 
         val entity = MetadataCacheEntity(
             cacheKey = cacheKey,

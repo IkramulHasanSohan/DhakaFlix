@@ -24,7 +24,7 @@ object TitleParser {
         RegexOption.IGNORE_CASE
     )
     private val ALPHA_RANGE_REGEX = Regex(
-        """(?<![A-Za-z0-9])([A-Za-z0-9])\s*[-–—]\s*([A-Za-z0-9])(?![A-Za-z0-9])"""
+        """(?<![A-Za-z0-9])([A-Za-z0-9])\s*[-–—―−]\s*([A-Za-z0-9])(?![A-Za-z0-9])"""
     )
     private val SEASON_FOLDER_REGEX = Regex(
         """^(?:season|series|book|part|vol(?:ume)?|disc|cd)\s*0*\d{1,2}\b|^s0*\d{1,2}(?:\s*[-–—]\s*s?0*\d{1,2})?$""",
@@ -212,7 +212,8 @@ object TitleParser {
         }
         title = title.replace(JUNK_TAGS, "")
         title = title.replace(Regex("""[\[\(\{].*?[\]\)\}]"""), " ")
-        title = title.replace(Regex("""[\-–—]+$"""), "")
+        title = title.replace(Regex("""[\(\[\{][^\)\]\}]*$"""), " ")
+        title = title.replace(Regex("""[\-–—―−:;,\s]+$"""), "")
         title = title.replace(Regex("""\s+"""), " ").trim()
 
         if (title.isBlank()) title = normalized
