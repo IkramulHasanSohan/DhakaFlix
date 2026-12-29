@@ -103,4 +103,35 @@ object DhakaFlixCatalog {
             hasYearFolders = false
         )
     )
+
+    val storageRoots: List<String> = listOf(
+        "http://172.16.50.14/DHAKA-FLIX-14/",
+        "http://172.16.50.12/DHAKA-FLIX-12/",
+        "http://172.16.50.10/DHAKA-FLIX-10/",
+        "http://172.16.50.7/DHAKA-FLIX-7/"
+    )
+
+    fun findCategoryById(id: String): CategoryConfig? =
+        categories.firstOrNull { it.id == id }
+
+    fun findCategoryByUrl(url: String): CategoryConfig? {
+        val decodedUrl = TitleParser.normalizeUrlForComparison(url)
+        return categories
+            .sortedByDescending { it.url.length }
+            .firstOrNull { cat ->
+                val catNorm = TitleParser.normalizeUrlForComparison(cat.url)
+                decodedUrl.startsWith(catNorm, ignoreCase = true)
+            }
+    }
+
+    fun inferMediaType(folderName: String): MediaType {
+        val lower = folderName.lowercase()
+        return when {
+            lower.contains("series") || lower.contains("tv") || lower.contains("drama") ||
+                lower.contains("anime") || lower.contains("cartoon") || lower.contains("natok") -> MediaType.SERIES
+            lower.contains("movie") || lower.contains("film") || lower.contains("imdb") ||
+                lower.contains("cinema") || lower.contains("dubbed") -> MediaType.MOVIE
+            else -> MediaType.OTHER
+        }
+    }
 }

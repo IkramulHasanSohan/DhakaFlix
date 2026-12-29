@@ -10,15 +10,20 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -29,7 +34,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -39,9 +46,11 @@ import com.dhakaflix.app.data.DhakaFlixCatalog
 import com.dhakaflix.app.data.MediaRepository
 import com.dhakaflix.app.data.TitleParser
 import com.dhakaflix.app.data.model.MediaItem
+import com.dhakaflix.app.data.model.MediaType
 import com.dhakaflix.app.data.model.PlayableFile
 import com.dhakaflix.app.data.model.RemoteEntry
 import com.dhakaflix.app.ui.HomeViewModel
+import com.dhakaflix.app.ui.SearchViewModel
 import com.dhakaflix.app.ui.player.PlayerActivity
 import com.dhakaflix.app.ui.theme.*
 import kotlinx.coroutines.launch
@@ -65,6 +74,7 @@ private fun DhakaFlixRoot(repository: MediaRepository) {
     var activeTab by remember { mutableStateOf(Tab.HOME) }
     var selectedItem by remember { mutableStateOf<MediaItem?>(null) }
     val homeVm: HomeViewModel = viewModel(factory = HomeViewModel.Factory(repository))
+    val searchVm: SearchViewModel = viewModel(factory = SearchViewModel.Factory(repository))
 
     if (selectedItem != null) {
         DetailScreen(
@@ -114,12 +124,16 @@ private fun DhakaFlixRoot(repository: MediaRepository) {
                 )
                 Tab.BROWSE -> BrowseScreen(repository = repository)
                 Tab.SEARCH -> SearchScreen(
-                    viewModel = homeVm,
+                    viewModel = searchVm,
                     onSelectItem = { selectedItem = it }
                 )
                 Tab.SETTINGS -> SettingsScreen(
                     repository = repository,
-                    onSaved = { homeVm.refresh() }
+                    searchViewModel = searchVm,
+                    onSaved = {
+                        homeVm.refresh()
+                        searchVm.refreshMetadataForCurrentResults()
+                    }
                 )
             }
         }
@@ -445,12 +459,23 @@ private fun DetailScreen(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    var displayItem by remember(item.id) { mutableStateOf(item) }
     var files by remember { mutableStateOf<List<PlayableFile>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
 
+    LaunchedEffect(item.id) {
+        if (item.posterUrl.isNullOrBlank() || item.overview.isNullOrBlank()) {
+            val enriched = runCatching { repository.enrichWithTmdb(item) }.getOrNull()
+            if (enriched != null) {
+                displayItem = enriched
+            }
+        }
+    }
+
     LaunchedEffect(item.url) {
         isLoading = true
+        error = null
         runCatching { repository.resolvePlayableFiles(item.url, item.isDirectory) }
             .onSuccess { files = it; isLoading = false }
             .onFailure { error = it.message; isLoading = false }
@@ -462,11 +487,11 @@ private fun DetailScreen(
     ) {
         item {
             Box(modifier = Modifier.fillMaxWidth().height(250.dp).background(SurfaceDark)) {
-                val img = item.backdropUrl ?: item.posterUrl
+                val img = displayItem.backdropUrl ?: displayItem.posterUrl
                 if (!img.isNullOrBlank()) {
                     AsyncImage(
                         model = img,
-                        contentDescription = item.title,
+                        contentDescription = displayItem.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
@@ -487,19 +512,24 @@ private fun DetailScreen(
 
         item {
             Column(modifier = Modifier.padding(horizontal = 16.dp)) {
-                Text(item.title, color = TextPrimary, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                Text(displayItem.title, color = TextPrimary, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                 val meta = listOfNotNull(
-                    item.year?.toString(),
-                    item.quality,
-                    item.rating?.let { "TMDB %.1f".format(it) }
+                    displayItem.year?.toString(),
+                    displayItem.quality,
+                    displayItem.rating?.let { "TMDB %.1f".format(it) }
                 ).joinToString(" • ")
                 if (meta.isNotBlank()) {
                     Spacer(Modifier.height(4.dp))
                     Text(meta, color = TextSecondary, fontSize = 13.sp)
                 }
-                if (!item.overview.isNullOrBlank()) {
+                val locationLabel = displayItem.parentPath.ifBlank { displayItem.categoryTitle }
+                if (locationLabel.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(locationLabel, color = NetflixRed.copy(alpha = 0.9f), fontSize = 12.sp)
+                }
+                displayItem.overview?.takeIf { it.isNotBlank() }?.let { overview ->
                     Spacer(Modifier.height(10.dp))
-                    Text(item.overview, color = TextPrimary.copy(alpha = 0.9f), fontSize = 14.sp)
+                    Text(overview, color = TextPrimary.copy(alpha = 0.9f), fontSize = 14.sp)
                 }
                 Spacer(Modifier.height(16.dp))
                 Text("Available Streams", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
@@ -544,9 +574,9 @@ private fun DetailScreen(
                                     PlayerActivity.launch(
                                         context = context,
                                         url = file.url,
-                                        title = item.title,
+                                        title = displayItem.title,
                                         subtitleUrl = file.subtitleUrls.firstOrNull(),
-                                        posterUrl = item.posterUrl
+                                        posterUrl = displayItem.posterUrl
                                     )
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = NetflixRed),
@@ -583,8 +613,10 @@ private fun BrowseScreen(repository: MediaRepository) {
         stack = stack + (title to url)
         scope.launch {
             isLoading = true
-            entries = runCatching { repository.listDirectory(url) }.getOrDefault(emptyList())
+            val fetched = runCatching { repository.listDirectory(url) }.getOrDefault(emptyList())
+            entries = fetched
             isLoading = false
+            launch { repository.indexBrowsedFolder(url, title, fetched) }
         }
     }
 
@@ -597,8 +629,11 @@ private fun BrowseScreen(repository: MediaRepository) {
             stack = popped
             scope.launch {
                 isLoading = true
-                entries = runCatching { repository.listDirectory(popped.last().second) }.getOrDefault(emptyList())
+                val target = popped.last()
+                val fetched = runCatching { repository.listDirectory(target.second) }.getOrDefault(emptyList())
+                entries = fetched
                 isLoading = false
+                launch { repository.indexBrowsedFolder(target.second, target.first, fetched) }
             }
         }
     }
@@ -682,43 +717,320 @@ private fun BrowseScreen(repository: MediaRepository) {
 
 @Composable
 private fun SearchScreen(
-    viewModel: HomeViewModel,
+    viewModel: SearchViewModel,
     onSelectItem: (MediaItem) -> Unit
 ) {
-    val state by viewModel.uiState.collectAsState()
-    var query by remember { mutableStateOf("") }
-    val allLoaded = remember(state.rows) { state.rows.flatMap { it.items } }
-    val matches = remember(query, allLoaded) {
-        if (query.isBlank()) allLoaded.take(24)
-        else allLoaded.filter {
-            it.title.contains(query, ignoreCase = true) ||
-                it.rawName.contains(query, ignoreCase = true)
-        }
-    }
+    val uiState by viewModel.uiState.collectAsState()
+    val indexProgress by viewModel.indexProgress.collectAsState()
+    val indexedCount by viewModel.indexedCount.collectAsState()
+    val focusManager = LocalFocusManager.current
 
-    Column(modifier = Modifier.fillMaxSize().background(DeepBlack).padding(16.dp)) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(DeepBlack)
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+    ) {
         OutlinedTextField(
-            value = query,
-            onValueChange = { query = it },
-            placeholder = { Text("Search movies, series, anime...") },
+            value = uiState.query,
+            onValueChange = { viewModel.onQueryChange(it) },
+            placeholder = { Text("Search all movies, series, anime, years...", color = TextSecondary) },
+            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = TextSecondary) },
+            trailingIcon = {
+                if (uiState.query.isNotEmpty()) {
+                    IconButton(onClick = { viewModel.onQueryChange("") }) {
+                        Icon(Icons.Default.Close, contentDescription = "Clear search", tint = TextSecondary)
+                    }
+                }
+            },
             singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedTextColor = TextPrimary,
+                unfocusedTextColor = TextPrimary,
+                focusedBorderColor = NetflixRed,
+                unfocusedBorderColor = Color(0xFF2D2D3A),
+                cursorColor = NetflixRed,
+                focusedContainerColor = SurfaceDark,
+                unfocusedContainerColor = SurfaceDark
+            ),
             modifier = Modifier.fillMaxWidth()
         )
-        Spacer(Modifier.height(14.dp))
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(matches, key = { it.id }) { item ->
-                ListItem(
-                    headlineContent = { Text(item.title, color = TextPrimary) },
-                    supportingContent = {
+
+        Spacer(Modifier.height(10.dp))
+
+        // Live full-catalog indexing status bar
+        if (indexProgress.isIndexing) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = CardDark),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val stepText = if (indexProgress.totalCategories > 0) {
+                            "Indexing libraries (${indexProgress.completedCategories}/${indexProgress.totalCategories})"
+                        } else {
+                            "Indexing DhakaFlix libraries..."
+                        }
                         Text(
-                            listOfNotNull(item.year?.toString(), item.quality).joinToString(" • "),
-                            color = TextSecondary
+                            text = stepText,
+                            color = TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
                         )
+                        Text(
+                            text = "$indexedCount titles",
+                            color = Color(0xFF4ADE80),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    if (indexProgress.currentLabel.isNotBlank()) {
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = indexProgress.currentLabel,
+                            color = TextSecondary,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    if (indexProgress.totalCategories > 0) {
+                        val frac = (indexProgress.completedCategories.toFloat() /
+                            indexProgress.totalCategories.toFloat()).coerceIn(0f, 1f)
+                        LinearProgressIndicator(
+                            progress = { frac },
+                            color = NetflixRed,
+                            trackColor = Color.White.copy(alpha = 0.15f),
+                            modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp))
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            color = NetflixRed,
+                            trackColor = Color.White.copy(alpha = 0.15f),
+                            modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp))
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = indexProgress.error
+                        ?: if (indexedCount > 0) "$indexedCount titles indexed across DhakaFlix"
+                        else "Catalog not indexed yet",
+                    color = if (indexProgress.error != null) Color(0xFFF59E0B) else TextSecondary,
+                    fontSize = 12.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(
+                    onClick = { viewModel.reindexCatalog() },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Icon(
+                        Icons.Default.Refresh,
+                        contentDescription = "Re-index",
+                        tint = NetflixRed,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text("Re-index", color = NetflixRed, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        // Category Filter Chips
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+        ) {
+            item(key = "all") {
+                FilterChip(
+                    selected = uiState.selectedCategoryId == null,
+                    onClick = { viewModel.onCategorySelected(null) },
+                    label = { Text("All", fontSize = 12.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = NetflixRed,
+                        selectedLabelColor = Color.White,
+                        containerColor = SurfaceDark,
+                        labelColor = TextSecondary
+                    )
+                )
+            }
+            items(DhakaFlixCatalog.categories, key = { it.id }) { cat ->
+                FilterChip(
+                    selected = uiState.selectedCategoryId == cat.id,
+                    onClick = { viewModel.onCategorySelected(cat.id) },
+                    label = { Text(cat.title, fontSize = 12.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = NetflixRed,
+                        selectedLabelColor = Color.White,
+                        containerColor = SurfaceDark,
+                        labelColor = TextSecondary
+                    )
+                )
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+
+        // Results header + live server search badge
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            val headerText = if (uiState.query.isBlank()) {
+                "Recently Indexed (${uiState.results.size})"
+            } else {
+                "${uiState.results.size} result(s) for \"${uiState.query.trim()}\""
+            }
+            Text(
+                text = headerText,
+                color = TextSecondary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium
+            )
+            if (uiState.isSearchingServer) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(
+                        color = NetflixRed,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Live server...", color = TextSecondary, fontSize = 11.sp)
+                }
+            }
+        }
+
+        if (uiState.results.isEmpty() && !uiState.isSearchingLocal) {
+            Box(
+                modifier = Modifier.fillMaxSize().padding(24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                val emptyText = when {
+                    indexProgress.isIndexing ->
+                        "Indexing DhakaFlix libraries — matching titles will appear here automatically..."
+                    uiState.query.isBlank() && indexedCount == 0 ->
+                        "No catalog indexed yet. Connect to your ISP Wi-Fi and tap Re-index above."
+                    else ->
+                        "No matches found. Try a shorter keyword, switch filter to All, or tap Re-index."
+                }
+                Text(
+                    text = emptyText,
+                    color = TextSecondary,
+                    fontSize = 14.sp
+                )
+            }
+        } else {
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(bottom = 20.dp)
+            ) {
+                items(uiState.results, key = { it.id }) { item ->
+                    SearchResultCard(item = item, onClick = { onSelectItem(item) })
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchResultCard(
+    item: MediaItem,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(SurfaceDark)
+            .clickable { onClick() }
+            .padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .width(52.dp)
+                .height(74.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(
+                    Brush.linearGradient(listOf(Color(0xFF232332), Color(0xFF14141B)))
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            if (!item.posterUrl.isNullOrBlank()) {
+                AsyncImage(
+                    model = item.posterUrl,
+                    contentDescription = item.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Icon(
+                    imageVector = when {
+                        !item.isDirectory -> Icons.Default.VideoFile
+                        item.mediaType == MediaType.SERIES -> Icons.Default.Tv
+                        else -> Icons.Default.Movie
                     },
-                    colors = ListItemDefaults.colors(containerColor = SurfaceDark),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { onSelectItem(item) }
+                    contentDescription = null,
+                    tint = TextSecondary,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+        }
+
+        Spacer(Modifier.width(12.dp))
+
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = item.title,
+                color = TextPrimary,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            val metaParts = listOfNotNull(
+                item.year?.toString(),
+                item.quality,
+                item.rating?.let { "TMDB %.1f".format(it) }
+            )
+            if (metaParts.isNotEmpty()) {
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = metaParts.joinToString(" • "),
+                    color = TextSecondary,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            val location = item.parentPath.ifBlank { item.categoryTitle }
+            if (location.isNotBlank()) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = location,
+                    color = NetflixRed.copy(alpha = 0.85f),
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -728,10 +1040,13 @@ private fun SearchScreen(
 @Composable
 private fun SettingsScreen(
     repository: MediaRepository,
+    searchViewModel: SearchViewModel,
     onSaved: () -> Unit
 ) {
     var apiKey by remember { mutableStateOf(repository.settings.tmdbApiKey) }
     var savedBanner by remember { mutableStateOf(false) }
+    val indexProgress by searchViewModel.indexProgress.collectAsState()
+    val indexedCount by searchViewModel.indexedCount.collectAsState()
 
     Column(modifier = Modifier.fillMaxSize().background(DeepBlack).padding(16.dp)) {
         Text("Settings", color = TextPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
@@ -765,6 +1080,28 @@ private fun SettingsScreen(
         if (savedBanner) {
             Spacer(Modifier.height(8.dp))
             Text("Saved! Refreshing catalog...", color = Color(0xFF4ADE80), fontSize = 13.sp)
+        }
+
+        Spacer(Modifier.height(28.dp))
+        Text("Search Catalog Index", color = TextPrimary, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = if (indexProgress.isIndexing) {
+                "Indexing DhakaFlix libraries (${indexProgress.completedCategories}/${indexProgress.totalCategories}) • $indexedCount titles so far..."
+            } else {
+                "$indexedCount titles indexed locally for instant thorough search across all DhakaFlix libraries and year folders."
+            },
+            color = TextSecondary,
+            fontSize = 13.sp
+        )
+        Spacer(Modifier.height(10.dp))
+        OutlinedButton(
+            onClick = { searchViewModel.reindexCatalog() },
+            enabled = !indexProgress.isIndexing
+        ) {
+            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(if (indexProgress.isIndexing) "Indexing..." else "Rebuild Full Search Index")
         }
     }
 }

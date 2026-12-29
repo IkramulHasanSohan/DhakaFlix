@@ -47,7 +47,19 @@ data class MediaItem(
     val posterUrl: String? = null,
     val backdropUrl: String? = null,
     val overview: String? = null,
-    val rating: Double? = null
+    val rating: Double? = null,
+    val categoryTitle: String = "",
+    val parentPath: String = ""
+)
+
+data class IndexProgress(
+    val isIndexing: Boolean = false,
+    val completedCategories: Int = 0,
+    val totalCategories: Int = 0,
+    val currentLabel: String = "",
+    val indexedCount: Int = 0,
+    val lastIndexedAt: Long = 0L,
+    val error: String? = null
 )
 
 data class PlayableFile(
@@ -72,6 +84,24 @@ data class H5aiItemsQuery(
 @Serializable
 data class H5aiResponse(
     val items: List<H5aiItem> = emptyList()
+)
+
+@Serializable
+data class H5aiSearchRequest(
+    val action: String = "get",
+    val search: H5aiSearchQuery
+)
+
+@Serializable
+data class H5aiSearchQuery(
+    val href: String,
+    val pattern: String,
+    val ignorecase: Boolean = true
+)
+
+@Serializable
+data class H5aiSearchResponse(
+    val search: List<H5aiItem> = emptyList()
 )
 
 @Serializable

@@ -4,6 +4,9 @@ import com.dhakaflix.app.data.TitleParser
 import com.dhakaflix.app.data.model.H5aiItemsQuery
 import com.dhakaflix.app.data.model.H5aiRequest
 import com.dhakaflix.app.data.model.H5aiResponse
+import com.dhakaflix.app.data.model.H5aiSearchQuery
+import com.dhakaflix.app.data.model.H5aiSearchRequest
+import com.dhakaflix.app.data.model.H5aiSearchResponse
 import com.dhakaflix.app.data.model.RemoteEntry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -20,7 +23,7 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
- * Fetches directory listings from DhakaFlix h5ai v0.29.0 storage nodes.
+ * Fetches directory listings and optional server-side search results from DhakaFlix h5ai v0.29.0 storage nodes.
  * Primary: h5ai JSON API (POST ? with action="get").
  * Fallback: parses h5ai's server-rendered <div id="fallback"><table> HTML.
  */
@@ -31,9 +34,19 @@ class H5aiClient(
         .followRedirects(true)
         .build()
 ) {
+    private val searchHttp: OkHttpClient by lazy {
+        okHttp.newBuilder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(12, TimeUnit.SECONDS)
+            .build()
+    }
     private val json = Json { ignoreUnknownKeys = true }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
-    private val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+    private val dateFormatThreadLocal = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat =
+            SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+    }
 
     suspend fun listDirectory(directoryUrl: String): List<RemoteEntry> = withContext(Dispatchers.IO) {
         val normalizedUrl = if (directoryUrl.endsWith("/")) directoryUrl else "$directoryUrl/"
@@ -49,6 +62,79 @@ class H5aiClient(
 
         // 2. Fallback to h5ai HTML <div id="fallback"><table>
         fetchViaHtmlFallback(origin, normalizedUrl, rawPath)
+    }
+
+    /**
+     * Queries h5ai's built-in recursive server search API if enabled on the storage node.
+     * Returns an empty list silently if the node has server-side search disabled or times out.
+     */
+    suspend fun searchServer(rootUrl: String, query: String): List<RemoteEntry> = withContext(Dispatchers.IO) {
+        val trimmedQuery = query.trim()
+        if (trimmedQuery.length < 2) return@withContext emptyList()
+
+        val normalizedUrl = if (rootUrl.endsWith("/")) rootUrl else "$rootUrl/"
+        val uri = runCatching { URI(normalizedUrl) }.getOrNull() ?: return@withContext emptyList()
+        val origin = "${uri.scheme}://${uri.authority}"
+        val rawPath = uri.rawPath.ifBlank { "/" }
+        val decodedRootPath = normalizeDecodedPath(rawPath)
+
+        val payload = json.encodeToString(
+            H5aiSearchRequest(
+                action = "get",
+                search = H5aiSearchQuery(
+                    href = rawPath,
+                    pattern = trimmedQuery,
+                    ignorecase = true
+                )
+            )
+        )
+        val req = Request.Builder()
+            .url("${normalizedUrl}?")
+            .header("User-Agent", "Mozilla/5.0 (Android 14; Mobile) DhakaFlix/1.0")
+            .post(payload.toRequestBody(jsonMediaType))
+            .build()
+
+        runCatching {
+            searchHttp.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use emptyList()
+                val body = resp.body?.string().orEmpty()
+                if (!body.trimStart().startsWith("{")) return@use emptyList()
+
+                val parsed = json.decodeFromString<H5aiSearchResponse>(body)
+                parsed.search.mapNotNull { item ->
+                    val href = item.href
+                    if (href.isBlank() || href.contains("/_h5ai/")) return@mapNotNull null
+                    val decodedItemPath = normalizeDecodedPath(href)
+                    if (decodedItemPath == decodedRootPath) return@mapNotNull null
+
+                    val isDir = href.endsWith("/")
+                    val name = TitleParser.decodeName(href)
+                    if (name.isBlank()) return@mapNotNull null
+                    if (isDir) {
+                        if (TitleParser.isNonMediaFolder(name) || TitleParser.isSeasonFolder(name)) {
+                            return@mapNotNull null
+                        }
+                    } else if (!TitleParser.isVideoFile(name)) {
+                        return@mapNotNull null
+                    }
+
+                    val fullUrl = if (href.startsWith("http://") || href.startsWith("https://")) {
+                        href
+                    } else {
+                        origin + if (href.startsWith("/")) href else "/$href"
+                    }
+
+                    RemoteEntry(
+                        name = name,
+                        fullUrl = fullUrl,
+                        path = href,
+                        isDirectory = isDir,
+                        modifiedMillis = item.time ?: 0L,
+                        sizeBytes = item.size ?: 0L
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
     }
 
     private fun fetchViaH5aiApi(origin: String, normalizedUrl: String, rawPath: String): List<RemoteEntry> {
@@ -67,25 +153,30 @@ class H5aiClient(
             if (!body.trimStart().startsWith("{")) return emptyList()
 
             val parsed = json.decodeFromString<H5aiResponse>(body)
-            val currentPath = rawPath.trimEnd('/') + "/"
+            val decodedCurrentPath = normalizeDecodedPath(rawPath)
 
             return parsed.items
                 .filter { item ->
                     val href = item.href
-                    href != currentPath &&
-                        href.startsWith(currentPath) &&
-                        !href.contains("/_h5ai/")
-                }
-                .filter { item ->
+                    if (href.isBlank() || href.contains("/_h5ai/")) return@filter false
+                    val decodedHref = normalizeDecodedPath(href)
+                    if (decodedHref == decodedCurrentPath || !decodedHref.startsWith(decodedCurrentPath)) {
+                        return@filter false
+                    }
                     // Keep only direct children of currentPath
-                    val relative = item.href.removePrefix(currentPath).trimEnd('/')
+                    val relative = decodedHref.removePrefix(decodedCurrentPath).trimEnd('/')
                     relative.isNotEmpty() && !relative.contains('/')
                 }
                 .map { item ->
                     val isDir = item.href.endsWith("/")
+                    val fullUrl = if (item.href.startsWith("http://") || item.href.startsWith("https://")) {
+                        item.href
+                    } else {
+                        origin + if (item.href.startsWith("/")) item.href else "/${item.href}"
+                    }
                     RemoteEntry(
                         name = TitleParser.decodeName(item.href),
-                        fullUrl = origin + item.href,
+                        fullUrl = fullUrl,
                         path = item.href,
                         isDirectory = isDir,
                         modifiedMillis = item.time ?: 0L,
@@ -102,6 +193,8 @@ class H5aiClient(
             .get()
             .build()
 
+        val decodedCurrentPath = normalizeDecodedPath(rawPath)
+
         okHttp.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return emptyList()
             val html = resp.body?.string().orEmpty()
@@ -112,22 +205,40 @@ class H5aiClient(
 
             for (row in rows) {
                 val anchor = row.selectFirst("td.fb-n a") ?: continue
+                val linkText = anchor.text().trim()
                 val rawHref = anchor.attr("href").trim()
-                if (rawHref.isEmpty() || rawHref == ".." || rawHref == "../" || rawHref.startsWith("http://browsehappy") || rawHref.contains("larsjung.de")) {
+                if (rawHref.isEmpty() ||
+                    rawHref == ".." ||
+                    rawHref == "../" ||
+                    linkText.equals("Parent Directory", ignoreCase = true) ||
+                    rawHref.startsWith("http://browsehappy") ||
+                    rawHref.contains("larsjung.de") ||
+                    rawHref.contains("/_h5ai/")
+                ) {
                     continue
                 }
                 val resolvedUrl = anchor.absUrl("href").ifBlank {
                     if (rawHref.startsWith("/")) origin + rawHref else normalizedUrl + rawHref
                 }
+                val path = runCatching { URI(resolvedUrl).rawPath }.getOrDefault(rawHref)
+                val decodedPath = normalizeDecodedPath(path)
+
+                // Strictly keep only direct children (prevents parent-directory loops)
+                if (decodedPath == decodedCurrentPath || !decodedPath.startsWith(decodedCurrentPath)) {
+                    continue
+                }
+                val relative = decodedPath.removePrefix(decodedCurrentPath).trimEnd('/')
+                if (relative.isEmpty() || relative.contains('/')) {
+                    continue
+                }
+
                 val isDir = resolvedUrl.endsWith("/")
                 val dateText = row.selectFirst("td.fb-d")?.text()?.trim().orEmpty()
-                val modified = runCatching { dateFormat.parse(dateText)?.time ?: 0L }.getOrDefault(0L)
-                val path = runCatching { URI(resolvedUrl).rawPath }.getOrDefault(rawHref)
-
-                if (path == rawPath) continue
+                val modified = runCatching { dateFormatThreadLocal.get()?.parse(dateText)?.time ?: 0L }
+                    .getOrDefault(0L)
 
                 entries += RemoteEntry(
-                    name = anchor.text().trim().ifBlank { TitleParser.decodeName(rawHref) },
+                    name = linkText.ifBlank { TitleParser.decodeName(rawHref) },
                     fullUrl = resolvedUrl,
                     path = path,
                     isDirectory = isDir,
@@ -137,5 +248,11 @@ class H5aiClient(
             }
             return entries
         }
+    }
+
+    private fun normalizeDecodedPath(path: String): String {
+        val decoded = TitleParser.decodePath(path).trim()
+        val withLeading = if (decoded.startsWith("/")) decoded else "/$decoded"
+        return withLeading.trimEnd('/') + "/"
     }
 }
