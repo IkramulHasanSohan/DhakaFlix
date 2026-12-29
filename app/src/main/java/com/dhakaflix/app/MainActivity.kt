@@ -2,6 +2,7 @@ package com.dhakaflix.app
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -53,6 +54,8 @@ import com.dhakaflix.app.ui.HomeViewModel
 import com.dhakaflix.app.ui.SearchViewModel
 import com.dhakaflix.app.ui.player.PlayerActivity
 import com.dhakaflix.app.ui.theme.*
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -72,9 +75,35 @@ private enum class Tab { HOME, BROWSE, SEARCH, SETTINGS }
 @Composable
 private fun DhakaFlixRoot(repository: MediaRepository) {
     var activeTab by remember { mutableStateOf(Tab.HOME) }
+    val tabBackStack = remember { mutableStateListOf<Tab>() }
     var selectedItem by remember { mutableStateOf<MediaItem?>(null) }
+    var browseStack by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var browseEntries by remember { mutableStateOf<List<RemoteEntry>>(emptyList()) }
     val homeVm: HomeViewModel = viewModel(factory = HomeViewModel.Factory(repository))
     val searchVm: SearchViewModel = viewModel(factory = SearchViewModel.Factory(repository))
+
+    fun navigateToTab(target: Tab) {
+        if (target == activeTab) return
+        if (target == Tab.HOME) {
+            tabBackStack.clear()
+        } else {
+            tabBackStack.remove(target)
+            tabBackStack.add(activeTab)
+        }
+        activeTab = target
+    }
+
+    fun navigateBackTab() {
+        val previous = if (tabBackStack.isNotEmpty()) {
+            tabBackStack.removeAt(tabBackStack.lastIndex)
+        } else {
+            Tab.HOME
+        }
+        if (previous == Tab.HOME) {
+            tabBackStack.clear()
+        }
+        activeTab = previous
+    }
 
     if (selectedItem != null) {
         DetailScreen(
@@ -85,31 +114,36 @@ private fun DhakaFlixRoot(repository: MediaRepository) {
         return
     }
 
+    // Intercept system back on every non-Home tab; on Home, let Android close/minimize the app.
+    BackHandler(enabled = activeTab != Tab.HOME) {
+        navigateBackTab()
+    }
+
     Scaffold(
         containerColor = DeepBlack,
         bottomBar = {
             NavigationBar(containerColor = Color(0xFF101016)) {
                 NavigationBarItem(
                     selected = activeTab == Tab.HOME,
-                    onClick = { activeTab = Tab.HOME },
+                    onClick = { navigateToTab(Tab.HOME) },
                     icon = { Icon(Icons.Default.Home, contentDescription = "Home") },
                     label = { Text("Home") }
                 )
                 NavigationBarItem(
                     selected = activeTab == Tab.BROWSE,
-                    onClick = { activeTab = Tab.BROWSE },
+                    onClick = { navigateToTab(Tab.BROWSE) },
                     icon = { Icon(Icons.Default.Folder, contentDescription = "Browse") },
                     label = { Text("Browse") }
                 )
                 NavigationBarItem(
                     selected = activeTab == Tab.SEARCH,
-                    onClick = { activeTab = Tab.SEARCH },
+                    onClick = { navigateToTab(Tab.SEARCH) },
                     icon = { Icon(Icons.Default.Search, contentDescription = "Search") },
                     label = { Text("Search") }
                 )
                 NavigationBarItem(
                     selected = activeTab == Tab.SETTINGS,
-                    onClick = { activeTab = Tab.SETTINGS },
+                    onClick = { navigateToTab(Tab.SETTINGS) },
                     icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
                     label = { Text("Settings") }
                 )
@@ -122,7 +156,13 @@ private fun DhakaFlixRoot(repository: MediaRepository) {
                     viewModel = homeVm,
                     onSelectItem = { selectedItem = it }
                 )
-                Tab.BROWSE -> BrowseScreen(repository = repository)
+                Tab.BROWSE -> BrowseScreen(
+                    repository = repository,
+                    stack = browseStack,
+                    entries = browseEntries,
+                    onStackChange = { browseStack = it },
+                    onEntriesChange = { browseEntries = it }
+                )
                 Tab.SEARCH -> SearchScreen(
                     viewModel = searchVm,
                     onSelectItem = { selectedItem = it }
@@ -458,6 +498,10 @@ private fun DetailScreen(
     repository: MediaRepository,
     onBack: () -> Unit
 ) {
+    BackHandler(enabled = true) {
+        onBack()
+    }
+
     val context = LocalContext.current
     var displayItem by remember(item.id) { mutableStateOf(item) }
     var files by remember { mutableStateOf<List<PlayableFile>>(emptyList()) }
@@ -602,40 +646,55 @@ private fun DetailScreen(
 }
 
 @Composable
-private fun BrowseScreen(repository: MediaRepository) {
+private fun BrowseScreen(
+    repository: MediaRepository,
+    stack: List<Pair<String, String>>,
+    entries: List<RemoteEntry>,
+    onStackChange: (List<Pair<String, String>>) -> Unit,
+    onEntriesChange: (List<RemoteEntry>) -> Unit
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var stack by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
-    var entries by remember { mutableStateOf<List<RemoteEntry>>(emptyList()) }
     var isLoading by remember { mutableStateOf(false) }
+    var loadJob by remember { mutableStateOf<Job?>(null) }
 
     fun openFolder(title: String, url: String) {
-        stack = stack + (title to url)
-        scope.launch {
+        loadJob?.cancel()
+        onStackChange(stack + (title to url))
+        loadJob = scope.launch {
             isLoading = true
             val fetched = runCatching { repository.listDirectory(url) }.getOrDefault(emptyList())
-            entries = fetched
+            if (!isActive) return@launch
+            onEntriesChange(fetched)
             isLoading = false
             launch { repository.indexBrowsedFolder(url, title, fetched) }
         }
     }
 
     fun goBack() {
+        loadJob?.cancel()
         if (stack.size <= 1) {
-            stack = emptyList()
-            entries = emptyList()
+            isLoading = false
+            onStackChange(emptyList())
+            onEntriesChange(emptyList())
         } else {
             val popped = stack.dropLast(1)
-            stack = popped
-            scope.launch {
+            onStackChange(popped)
+            loadJob = scope.launch {
                 isLoading = true
                 val target = popped.last()
                 val fetched = runCatching { repository.listDirectory(target.second) }.getOrDefault(emptyList())
-                entries = fetched
+                if (!isActive) return@launch
+                onEntriesChange(fetched)
                 isLoading = false
                 launch { repository.indexBrowsedFolder(target.second, target.first, fetched) }
             }
         }
+    }
+
+    // Step up through nested folders first; once at Browse root, back falls through to previous tab.
+    BackHandler(enabled = stack.isNotEmpty()) {
+        goBack()
     }
 
     Column(modifier = Modifier.fillMaxSize().background(DeepBlack)) {
