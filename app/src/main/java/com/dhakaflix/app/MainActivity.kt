@@ -809,6 +809,8 @@ private fun SearchScreen(
     val uiState by viewModel.uiState.collectAsState()
     val indexProgress by viewModel.indexProgress.collectAsState()
     val indexedCount by viewModel.indexedCount.collectAsState()
+    val activeCategories by viewModel.activeCategories.collectAsState()
+    val activeServer by viewModel.activeFtpServer.collectAsState()
     val focusManager = LocalFocusManager.current
 
     Column(
@@ -861,7 +863,7 @@ private fun SearchScreen(
                         val stepText = if (indexProgress.totalCategories > 0) {
                             "Indexing libraries (${indexProgress.completedCategories}/${indexProgress.totalCategories})"
                         } else {
-                            "Indexing DhakaFlix libraries..."
+                            "Indexing ${activeServer.name} libraries..."
                         }
                         Text(
                             text = stepText,
@@ -914,7 +916,7 @@ private fun SearchScreen(
             ) {
                 Text(
                     text = indexProgress.error
-                        ?: if (indexedCount > 0) "$indexedCount titles indexed across DhakaFlix"
+                        ?: if (indexedCount > 0) "$indexedCount titles indexed across ${activeServer.name}"
                         else "Catalog not indexed yet",
                     color = if (indexProgress.error != null) Color(0xFFF59E0B) else TextSecondary,
                     fontSize = 12.sp,
@@ -956,7 +958,7 @@ private fun SearchScreen(
                     )
                 )
             }
-            items(viewModel.activeCategories.collectAsState().value, key = { it.id }) { cat ->
+            items(activeCategories, key = { it.id }) { cat ->
                 FilterChip(
                     selected = uiState.selectedCategoryId == cat.id,
                     onClick = { viewModel.onCategorySelected(cat.id) },
@@ -1008,12 +1010,11 @@ private fun SearchScreen(
                 modifier = Modifier.fillMaxSize().padding(24.dp),
                 contentAlignment = Alignment.Center
             ) {
-                val activeServerName = viewModel.activeFtpServer.collectAsState().value.name
                 val emptyText = when {
                     indexProgress.isIndexing ->
-                        "Indexing $activeServerName libraries — matching titles will appear here automatically..."
+                        "Indexing ${activeServer.name} libraries — matching titles will appear here automatically..."
                     uiState.query.isBlank() && indexedCount == 0 ->
-                        "No catalog indexed yet for $activeServerName. Connect to your ISP Wi-Fi and tap Re-index above."
+                        "No catalog indexed yet for ${activeServer.name}. Connect to your ISP Wi-Fi and tap Re-index above."
                     else ->
                         "No matches found. Try a shorter keyword, switch filter to All, or tap Re-index."
                 }
