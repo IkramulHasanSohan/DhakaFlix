@@ -3,7 +3,7 @@
 A Netflix-style streaming client tailored for **DhakaFlix** (`http://172.16.50.4/` and its `h5ai v0.29.0` storage nodes `172.16.50.7`, `.10`, `.12`, and `.14`), rewritten with a unified core and native desktop UI in the [**Blood programming language**](https://github.com/anomalyco/blood).
 
 ## Downloads
-Grab the latest release for your platform from [GitHub Releases](https://github.com/IkramulHasanSohan/SAMFTP/releases):
+Grab the latest release for your platform from [GitHub Releases](https://github.com/IkramulHasanSohan/DhakaFlix/releases):
 
 - **Android (`DhakaFlix-vX.Y.Z.apk`)**: Signed release APK with in-place updates, built-in Media3 ExoPlayer, and embedded native `arm64-v8a` Blood core engine (`libdhakaflix_blood.so`).
 - **macOS Apple Silicon (`DhakaFlix-vX.Y.Z-macos-arm64.zip`)**: Native Blood Metal GPU `.app` bundle for M1/M2/M3/M4 Macs.
