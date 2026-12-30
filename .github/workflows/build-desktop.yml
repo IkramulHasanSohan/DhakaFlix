@@ -3,6 +3,8 @@ name: Build DhakaFlix Desktop (macOS Apple Silicon & Windows x64)
 on:
   push:
     branches: [ main, master ]
+    paths:
+      - 'blood/**'
   workflow_dispatch:
 
 env:
@@ -11,7 +13,7 @@ env:
 jobs:
   build-macos-arm64:
     name: macOS Apple Silicon (arm64)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
