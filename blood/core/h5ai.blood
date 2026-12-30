@@ -1,0 +1,339 @@
+namespace dhakaflix_core
+
+fn normalize_decoded_path(path: str) -> str {
+    let decoded = decode_path(path).trim()
+    let with_leading = if decoded.starts_with("/") { decoded } else { "/${decoded}" }
+    let stripped = trim_trailing_slashes(with_leading)
+    "${stripped}/"
+}
+
+pub fn decode_html_entities(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+        4 | 6 | 9 | 11 => 30
+        2 => if is_leap_year(year) { 29 } else { 28 }
+        _ => 30
+    }
+}
+
+/// Parses h5ai fallback timestamp "YYYY-MM-DD HH:MM" into Unix milliseconds (UTC).
+pub fn parse_h5ai_date_ms(text: str) -> i64 {
+    let t = text.trim()
+    if t.len() < 16 { return 0 }
+    let year = std.num.parse_i64(t[0..4]) catch { _ => return 0 }
+    let month = std.num.parse_i64(t[5..7]) catch { _ => return 0 }
+    let day = std.num.parse_i64(t[8..10]) catch { _ => return 0 }
+    let hour = std.num.parse_i64(t[11..13]) catch { _ => return 0 }
+    let min = std.num.parse_i64(t[14..16]) catch { _ => return 0 }
+    if year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 {
+        return 0
+    }
+    let days: i64 = 0
+    let y: i64 = 1970
+    while y < year {
+        days += if is_leap_year(y) { 366 } else { 365 }
+        y += 1
+    }
+    let m: i64 = 1
+    while m < month {
+        days += days_in_month(year, m)
+        m += 1
+    }
+    days += (day - 1)
+    let secs = days * 86400 + hour * 3600 + min * 60
+    secs * 1000
+}
+
+pub fn parse_h5ai_json(body: str, origin: str, raw_path: str) -> Vec<RemoteEntry> {
+    let trimmed = body.trim()
+    if !trimmed.starts_with("{") { return [] }
+    let parsed = std.json.decode<H5aiResponse>(trimmed) catch { _ => return [] }
+    let decoded_current = normalize_decoded_path(raw_path)
+
+    let out: Vec<RemoteEntry> = []
+    for i in 0..parsed.items.len() {
+        let href = parsed.items[i].href.clone()
+        if href.is_empty() || href.contains("/_h5ai/") { continue }
+        let decoded_href = normalize_decoded_path(href)
+        if decoded_href == decoded_current || !decoded_href.starts_with(decoded_current) {
+            continue
+        }
+        let rel = trim_trailing_slashes(decoded_href[decoded_current.len()..decoded_href.len()].clone())
+        if rel.is_empty() || rel.contains("/") { continue }
+
+        let is_dir = href.ends_with("/")
+        let full_url = if href.starts_with("http://") || href.starts_with("https://") {
+            href.clone()
+        } else if href.starts_with("/") {
+            "${origin}${href}"
+        } else {
+            "${origin}/${href}"
+        }
+
+        out.push(RemoteEntry {
+            name: decode_name(href),
+            full_url,
+            path: href,
+            is_directory: is_dir,
+            modified_millis: parsed.items[i].time ?? 0,
+            size_bytes: parsed.items[i].size ?? 0,
+        })
+    }
+    move out
+}
+
+pub fn parse_h5ai_search_json(body: str, origin: str, raw_path: str) -> Vec<RemoteEntry> {
+    let trimmed = body.trim()
+    if !trimmed.starts_with("{") { return [] }
+    let parsed = std.json.decode<H5aiSearchResponse>(trimmed) catch { _ => return [] }
+    let decoded_root = normalize_decoded_path(raw_path)
+
+    let out: Vec<RemoteEntry> = []
+    for i in 0..parsed.search.len() {
+        let href = parsed.search[i].href.clone()
+        if href.is_empty() || href.contains("/_h5ai/") { continue }
+        let decoded_item = normalize_decoded_path(href)
+        if decoded_item == decoded_root { continue }
+
+        let is_dir = href.ends_with("/")
+        let name = decode_name(href)
+        if name.is_empty() { continue }
+        if is_dir {
+            if is_non_media_folder(name) || is_season_folder(name) { continue }
+        } else if !is_video_file(name) {
+            continue
+        }
+
+        let full_url = if href.starts_with("http://") || href.starts_with("https://") {
+            href.clone()
+        } else if href.starts_with("/") {
+            "${origin}${href}"
+        } else {
+            "${origin}/${href}"
+        }
+
+        out.push(RemoteEntry {
+            name,
+            full_url,
+            path: href,
+            is_directory: is_dir,
+            modified_millis: parsed.search[i].time ?? 0,
+            size_bytes: parsed.search[i].size ?? 0,
+        })
+    }
+    move out
+}
+
+fn strip_html_tags(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let in_tag = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '<' {
+            in_tag = true
+        } else if b == '>' {
+            in_tag = false
+        } else if !in_tag {
+            out.push_byte(b)
+        }
+    }
+    let raw = out.to_str() catch { _ => "" }
+    decode_html_entities(raw).trim()
+}
+
+fn extract_attr(tag_html: str, attr_name: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(tag_html)
+    let needle = "${attr_name}="
+    let pos = lower.find(needle) catch { _ => return .None }
+    let val_start = pos + needle.len()
+    if val_start >= tag_html.len() { return .None }
+    let q = tag_html.byte(val_start)
+    if q == '"' || q == '\'' {
+        let end = val_start + 1
+        while end < tag_html.len() && tag_html.byte(end) != q {
+            end += 1
+        }
+        return .Some(decode_html_entities(tag_html[val_start + 1..end].clone()))
+    }
+    let end = val_start
+    while end < tag_html.len() && tag_html.byte(end) != ' ' && tag_html.byte(end) != '>' {
+        end += 1
+    }
+    .Some(decode_html_entities(tag_html[val_start..end].clone()))
+}
+
+/// Parses h5ai's server-rendered <div id="fallback"><table> HTML table, strictly
+/// keeping direct children and filtering out Parent Directory / external links.
+pub fn parse_h5ai_html(html_text: str, origin: str, normalized_url: str, raw_path: str) -> Vec<RemoteEntry> {
+    let lower = std.text.ascii_lower_str(html_text)
+    let start_pos = lower.find("id=\"fallback\"") catch {
+        _ => lower.find("id='fallback'") catch { _ => 0 }
+    }
+    let decoded_current = normalize_decoded_path(raw_path)
+    let out: Vec<RemoteEntry> = []
+
+    let pos = start_pos
+    while pos < lower.len() {
+        let tr_start = lower.find_from("<tr", pos) catch { _ => break }
+        let tr_end = lower.find_from("</tr>", tr_start) catch { _ => lower.len() }
+        let row = html_text[tr_start..tr_end].clone()
+        let row_lower = lower[tr_start..tr_end].clone()
+        pos = if tr_end < lower.len() { tr_end + 5 } else { lower.len() }
+
+        // Locate <td class="fb-n"> (or first <a href=...> in row)
+        let name_td_pos = row_lower.find("fb-n") catch { _ => 0 }
+        let a_start = row_lower.find_from("<a", name_td_pos) catch { _ => continue }
+        let a_tag_end = row_lower.find_from(">", a_start) catch { _ => continue }
+        let a_close = row_lower.find_from("</a>", a_tag_end) catch { _ => continue }
+
+        let a_open_tag = row[a_start..a_tag_end + 1].clone()
+        let .Some(raw_href_untrimmed) = extract_attr(a_open_tag, "href") else { continue }
+        let raw_href = raw_href_untrimmed.trim()
+        let link_text = strip_html_tags(row[a_tag_end + 1..a_close].clone())
+
+        if raw_href.is_empty() ||
+            raw_href == ".." ||
+            raw_href == "../" ||
+            std.text.eq_ignore_ascii_case(link_text, "Parent Directory") ||
+            raw_href.starts_with("http://browsehappy") ||
+            raw_href.contains("larsjung.de") ||
+            raw_href.contains("/_h5ai/") {
+            continue
+        }
+
+        let resolved_url = if raw_href.starts_with("http://") || raw_href.starts_with("https://") {
+            raw_href.clone()
+        } else if raw_href.starts_with("/") {
+            "${origin}${raw_href}"
+        } else {
+            "${normalized_url}${raw_href}"
+        }
+
+        let path = url_raw_path(resolved_url)
+        let decoded_path = normalize_decoded_path(path)
+        if decoded_path == decoded_current || !decoded_path.starts_with(decoded_current) {
+            continue
+        }
+        let rel = trim_trailing_slashes(decoded_path[decoded_current.len()..decoded_path.len()].clone())
+        if rel.is_empty() || rel.contains("/") { continue }
+
+        let is_dir = resolved_url.ends_with("/")
+
+        // Parse date cell <td class="fb-d">YYYY-MM-DD HH:MM</td>
+        let modified: i64 = 0
+        let date_td = row_lower.find("fb-d") catch { _ => row_lower.len() }
+        if date_td < row_lower.len() {
+            let gt = row_lower.find_from(">", date_td) catch { _ => row_lower.len() }
+            if gt < row_lower.len() {
+                let td_close = row_lower.find_from("</td>", gt) catch { _ => row_lower.len() }
+                if td_close <= row.len() && gt + 1 < td_close {
+                    let date_text = strip_html_tags(row[gt + 1..td_close].clone())
+                    modified = parse_h5ai_date_ms(date_text)
+                }
+            }
+        }
+
+        let final_name = if link_text.is_empty() { decode_name(raw_href) } else { link_text }
+        out.push(RemoteEntry {
+            name: final_name,
+            full_url: resolved_url,
+            path,
+            is_directory: is_dir,
+            modified_millis: modified,
+            size_bytes: 0,
+        })
+    }
+    move out
+}
+
+pub fn list_directory(directory_url: str) -> Vec<RemoteEntry> needs { http.Client } {
+    let normalized_url = if directory_url.ends_with("/") { directory_url.clone() } else { "${directory_url}/" }
+    let origin = url_origin(normalized_url)
+    let raw_path = url_raw_path(normalized_url)
+
+    // 1. Primary: h5ai JSON API (POST ? with action="get")
+    let payload = std.json.encode(H5aiRequest {
+        action: "get",
+        items: H5aiItemsQuery { href: raw_path.clone(), what: 1 },
+    })
+    let post_url = "${normalized_url}?"
+    let post_req = http.ClientRequest.post(post_url)
+        .with_json_body(payload)
+        .with_timeout(http.ClientTimeout { connect_ms: 8_000, headers_ms: 12_000, idle_ms: 12_000, total_ms: 18_000 })
+
+    let json_entries: Vec<RemoteEntry> = try {
+        let resp = http.Client.execute(post_req)?
+        if resp.is_ok() {
+            let body = resp.text()?
+            parse_h5ai_json(body, origin, raw_path)
+        } else {
+            []
+        }
+    } catch { _ => [] }
+
+    if !json_entries.is_empty() {
+        return move json_entries
+    }
+
+    // 2. Fallback: parse h5ai HTML <div id="fallback"><table>
+    let get_req = http.ClientRequest.get(normalized_url.clone())
+        .with_timeout(http.ClientTimeout { connect_ms: 8_000, headers_ms: 12_000, idle_ms: 12_000, total_ms: 18_000 })
+
+    try {
+        let resp = http.Client.execute(get_req)?
+        if resp.is_ok() {
+            let body = resp.text()?
+            parse_h5ai_html(body, origin, normalized_url, raw_path)
+        } else {
+            []
+        }
+    } catch { _ => [] }
+}
+
+/// Queries h5ai's server-side search API if enabled on the node; returns [] silently otherwise.
+pub fn search_server(root_url: str, query: str) -> Vec<RemoteEntry> needs { http.Client } {
+    let trimmed = query.trim()
+    if trimmed.len() < 2 { return [] }
+    let normalized_url = if root_url.ends_with("/") { root_url.clone() } else { "${root_url}/" }
+    let origin = url_origin(normalized_url)
+    let raw_path = url_raw_path(normalized_url)
+
+    let payload = std.json.encode(H5aiSearchRequest {
+        action: "get",
+        search: H5aiSearchQuery {
+            href: raw_path.clone(),
+            pattern: trimmed,
+            ignorecase: true,
+        },
+    })
+    let post_url = "${normalized_url}?"
+    let req = http.ClientRequest.post(post_url)
+        .with_json_body(payload)
+        .with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 8_000, idle_ms: 8_000, total_ms: 10_000 })
+
+    try {
+        let resp = http.Client.execute(req)?
+        if resp.is_ok() {
+            let body = resp.text()?
+            parse_h5ai_search_json(body, origin, raw_path)
+        } else {
+            []
+        }
+    } catch { _ => [] }
+}

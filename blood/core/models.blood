@@ -1,0 +1,184 @@
+namespace dhakaflix_core
+
+@derive(std.Json, std.Eq, Copy)
+pub enum MediaType {
+    Movie
+    Series
+    Other
+}
+
+pub fn media_type_to_str(t: MediaType) -> str {
+    match t {
+        .Movie => "MOVIE"
+        .Series => "SERIES"
+        .Other => "OTHER"
+    }
+}
+
+pub fn media_type_from_str(s: str) -> MediaType {
+    match s {
+        "MOVIE" => .Movie
+        "SERIES" => .Series
+        _ => .Other
+    }
+}
+
+@derive(std.Json, std.Eq)
+pub struct CategoryConfig {
+    pub id: str
+    pub title: str
+    pub url: str
+    pub media_type: MediaType
+    pub has_year_folders: bool
+}
+
+@derive(std.Json, std.Eq)
+pub struct RemoteEntry {
+    pub name: str
+    pub full_url: str
+    pub path: str
+    pub is_directory: bool
+    pub modified_millis: i64 = 0
+    pub size_bytes: i64 = 0
+}
+
+@derive(std.Json, std.Eq)
+pub struct ParsedTitle {
+    pub clean_title: str
+    pub year: Option<i64> = .None
+    pub quality: Option<str> = .None
+    pub season: Option<i64> = .None
+    pub episode: Option<i64> = .None
+}
+
+@derive(std.Json, std.Eq)
+pub struct MediaItem {
+    pub id: str
+    pub raw_name: str
+    pub title: str
+    pub year: Option<i64> = .None
+    pub quality: Option<str> = .None
+    pub category_id: str
+    pub media_type: MediaType
+    pub url: str
+    pub is_directory: bool
+    pub modified_millis: i64 = 0
+    pub poster_url: Option<str> = .None
+    pub backdrop_url: Option<str> = .None
+    pub overview: Option<str> = .None
+    pub rating: Option<f64> = .None
+    pub category_title: str = ""
+    pub parent_path: str = ""
+}
+
+@derive(std.Json, std.Eq)
+pub struct PlayableFile {
+    pub name: str
+    pub url: str
+    pub size_bytes: i64 = 0
+    pub subtitle_urls: Vec<str> = []
+}
+
+@derive(std.Json, std.Eq)
+pub struct WatchHistoryEntry {
+    pub stream_url: str
+    pub title: str
+    pub subtitle_url: Option<str> = .None
+    pub poster_url: Option<str> = .None
+    pub position_ms: i64 = 0
+    pub duration_ms: i64 = 0
+    pub updated_at: i64 = 0
+}
+
+@derive(std.Json, std.Eq)
+pub struct MetadataCacheEntry {
+    pub cache_key: str
+    pub poster_url: Option<str> = .None
+    pub backdrop_url: Option<str> = .None
+    pub overview: Option<str> = .None
+    pub rating: Option<f64> = .None
+    pub cached_at: i64 = 0
+}
+
+@derive(std.Json, std.Eq)
+pub struct CatalogRecord {
+    pub url: str
+    pub raw_name: str
+    pub clean_title: str
+    pub search_text: str
+    pub year: Option<i64> = .None
+    pub quality: Option<str> = .None
+    pub category_id: str
+    pub category_title: str
+    pub media_type: str
+    pub parent_path: str
+    pub is_directory: bool
+    pub modified_millis: i64 = 0
+    pub indexed_at: i64 = 0
+}
+
+@derive(std.Json, std.Eq)
+pub struct IndexSummary {
+    pub total_indexed: u64 = 0
+    pub discovered: u64 = 0
+    pub categories_scanned: u64 = 0
+    pub error: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct H5aiItemsQuery {
+    pub href: str
+    pub what: i64 = 1
+}
+
+@derive(std.Json)
+pub struct H5aiRequest {
+    pub action: str = "get"
+    pub items: H5aiItemsQuery
+}
+
+@derive(std.Json)
+pub struct H5aiSearchQuery {
+    pub href: str
+    pub pattern: str
+    pub ignorecase: bool = true
+}
+
+@derive(std.Json)
+pub struct H5aiSearchRequest {
+    pub action: str = "get"
+    pub search: H5aiSearchQuery
+}
+
+@derive(std.Json)
+pub struct H5aiItem {
+    pub href: str
+    pub time: Option<i64> = .None
+    pub size: Option<i64> = .None
+}
+
+@derive(std.Json)
+pub struct H5aiResponse {
+    pub items: Vec<H5aiItem> = []
+}
+
+@derive(std.Json)
+pub struct H5aiSearchResponse {
+    pub search: Vec<H5aiItem> = []
+}
+
+@derive(std.Json)
+pub struct TmdbResult {
+    pub id: i64 = 0
+    pub title: Option<str> = .None
+    pub name: Option<str> = .None
+    pub overview: Option<str> = .None
+    pub poster_path: Option<str> = .None
+    pub backdrop_path: Option<str> = .None
+    pub vote_average: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct TmdbSearchResponse {
+    pub results: Vec<TmdbResult> = []
+}

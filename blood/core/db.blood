@@ -1,0 +1,337 @@
+namespace dhakaflix_core
+
+fn v_text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+fn v_opt_text(o: Option<str>) -> bsqlite.OwnedVal {
+    match o {
+        .Some(s) => v_text(s)
+        .None => .Null
+    }
+}
+
+fn v_opt_int(o: Option<i64>) -> bsqlite.OwnedVal {
+    match o {
+        .Some(n) => .Int(n)
+        .None => .Null
+    }
+}
+
+fn v_opt_real(o: Option<f64>) -> bsqlite.OwnedVal {
+    match o {
+        .Some(n) => .Real(n)
+        .None => .Null
+    }
+}
+
+fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    let .Some(cell) = rows.cell(row, col) else { return "" }
+    match cell {
+        .Text(b) => std.text.from_utf8_slice(b.view_of()) catch { _ => "" }
+        .Int(n) => "${n}"
+        _ => ""
+    }
+}
+
+fn cell_opt_str(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(row, col) else { return .None }
+    match cell {
+        .Null => .None
+        .Text(b) => {
+            let s = std.text.from_utf8_slice(b.view_of()) catch { _ => return .None }
+            if s.is_empty() { .None } else { .Some(s) }
+        }
+        _ => .None
+    }
+}
+
+fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    let .Some(cell) = rows.cell(row, col) else { return 0 }
+    match cell {
+        .Int(n) => n
+        _ => 0
+    }
+}
+
+fn cell_opt_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    let .Some(cell) = rows.cell(row, col) else { return .None }
+    match cell {
+        .Int(n) => .Some(n)
+        _ => .None
+    }
+}
+
+fn cell_opt_f64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<f64> {
+    let .Some(cell) = rows.cell(row, col) else { return .None }
+    match cell {
+        .Real(f) => .Some(f)
+        .Int(n) => .Some(n.to_f64())
+        _ => .None
+    }
+}
+
+pub fn init_database(db_path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS catalog_items (
+            url TEXT NOT NULL PRIMARY KEY,
+            raw_name TEXT NOT NULL,
+            clean_title TEXT NOT NULL,
+            search_text TEXT NOT NULL,
+            year INTEGER,
+            quality TEXT,
+            category_id TEXT NOT NULL,
+            category_title TEXT NOT NULL,
+            media_type TEXT NOT NULL,
+            parent_path TEXT NOT NULL,
+            is_directory INTEGER NOT NULL,
+            modified_millis INTEGER NOT NULL,
+            indexed_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_catalog_cat ON catalog_items (category_id);
+        CREATE INDEX IF NOT EXISTS idx_catalog_title ON catalog_items (clean_title);
+        CREATE INDEX IF NOT EXISTS idx_catalog_mod ON catalog_items (modified_millis);
+
+        CREATE TABLE IF NOT EXISTS watch_history (
+            stream_url TEXT NOT NULL PRIMARY KEY,
+            title TEXT NOT NULL,
+            subtitle_url TEXT,
+            poster_url TEXT,
+            position_ms INTEGER NOT NULL,
+            duration_ms INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS metadata_cache (
+            cache_key TEXT NOT NULL PRIMARY KEY,
+            poster_url TEXT,
+            backdrop_url TEXT,
+            overview TEXT,
+            rating REAL,
+            cached_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT NOT NULL PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+    """)?
+}
+
+pub fn db_upsert_catalog(db_path: str, items: [CatalogRecord]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if items.is_empty() { return }
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    for i in 0..items.len() {
+        let it = items[i]
+        let is_dir_int: i64 = if it.is_directory { 1 } else { 0 }
+        let params: Vec<bsqlite.OwnedVal> = [
+            v_text(it.url),
+            v_text(it.raw_name),
+            v_text(it.clean_title),
+            v_text(it.search_text),
+            v_opt_int(it.year),
+            v_opt_text(it.quality.clone()),
+            v_text(it.category_id),
+            v_text(it.category_title),
+            v_text(it.media_type),
+            v_text(it.parent_path),
+            .Int(is_dir_int),
+            .Int(it.modified_millis),
+            .Int(it.indexed_at),
+        ]
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO catalog_items (url, raw_name, clean_title, search_text, year, quality, category_id, category_title, media_type, parent_path, is_directory, modified_millis, indexed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params.view_of(),
+        )?
+    }
+    let _ = db.exec("COMMIT")?
+}
+
+pub fn db_delete_stale_catalog(db_path: str, cutoff_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let params: Vec<bsqlite.OwnedVal> = [.Int(cutoff_ms)]
+    let _ = db.exec_params("DELETE FROM catalog_items WHERE indexed_at < ?1", params.view_of())?
+}
+
+pub fn db_catalog_count(db_path: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT COUNT(*) FROM catalog_items")?
+    if rows.is_empty() { return 0 }
+    let n = cell_i64(rows, 0, 0)
+    if n < 0 { 0 } else { n.to_u64() }
+}
+
+pub fn db_last_indexed_at(db_path: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT MAX(indexed_at) FROM catalog_items")?
+    if rows.is_empty() { return 0 }
+    cell_i64(rows, 0, 0)
+}
+
+fn rows_to_catalog_records(rows: bsqlite.RowSet) -> Vec<CatalogRecord> {
+    let out: Vec<CatalogRecord> = []
+    for r in 0..rows.len() {
+        out.push(CatalogRecord {
+            url: cell_str(rows, r, 0),
+            raw_name: cell_str(rows, r, 1),
+            clean_title: cell_str(rows, r, 2),
+            search_text: cell_str(rows, r, 3),
+            year: cell_opt_i64(rows, r, 4),
+            quality: cell_opt_str(rows, r, 5),
+            category_id: cell_str(rows, r, 6),
+            category_title: cell_str(rows, r, 7),
+            media_type: cell_str(rows, r, 8),
+            parent_path: cell_str(rows, r, 9),
+            is_directory: cell_i64(rows, r, 10) != 0,
+            modified_millis: cell_i64(rows, r, 11),
+            indexed_at: cell_i64(rows, r, 12),
+        })
+    }
+    move out
+}
+
+pub fn db_recent_catalog(db_path: str, category_id: Option<str>, limit: i64) -> Vec<CatalogRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let rows = if category_id is .Some(cid) {
+        let params: Vec<bsqlite.OwnedVal> = [v_text(cid), .Int(limit)]
+        db.query_params(
+            "SELECT url, raw_name, clean_title, search_text, year, quality, category_id, category_title, media_type, parent_path, is_directory, modified_millis, indexed_at FROM catalog_items WHERE category_id = ?1 ORDER BY modified_millis DESC LIMIT ?2",
+            params.view_of(),
+        )?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [.Int(limit)]
+        db.query_params(
+            "SELECT url, raw_name, clean_title, search_text, year, quality, category_id, category_title, media_type, parent_path, is_directory, modified_millis, indexed_at FROM catalog_items ORDER BY modified_millis DESC LIMIT ?1",
+            params.view_of(),
+        )?
+    }
+    rows_to_catalog_records(rows)
+}
+
+pub fn db_search_candidates(
+    db_path: str,
+    token: str,
+    category_id: Option<str>,
+    limit: i64,
+) -> Vec<CatalogRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let pattern = "%${token}%"
+    let rows = if category_id is .Some(cid) {
+        let params: Vec<bsqlite.OwnedVal> = [v_text(cid), v_text(pattern), .Int(limit)]
+        db.query_params(
+            "SELECT url, raw_name, clean_title, search_text, year, quality, category_id, category_title, media_type, parent_path, is_directory, modified_millis, indexed_at FROM catalog_items WHERE category_id = ?1 AND (search_text LIKE ?2 OR raw_name LIKE ?2) ORDER BY modified_millis DESC LIMIT ?3",
+            params.view_of(),
+        )?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [v_text(pattern), .Int(limit)]
+        db.query_params(
+            "SELECT url, raw_name, clean_title, search_text, year, quality, category_id, category_title, media_type, parent_path, is_directory, modified_millis, indexed_at FROM catalog_items WHERE (search_text LIKE ?1 OR raw_name LIKE ?1) ORDER BY modified_millis DESC LIMIT ?2",
+            params.view_of(),
+        )?
+    }
+    rows_to_catalog_records(rows)
+}
+
+pub fn db_save_watch_history(db_path: str, entry: WatchHistoryEntry) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(entry.stream_url),
+        v_text(entry.title),
+        v_opt_text(entry.subtitle_url.clone()),
+        v_opt_text(entry.poster_url.clone()),
+        .Int(entry.position_ms),
+        .Int(entry.duration_ms),
+        .Int(entry.updated_at),
+    ]
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO watch_history (stream_url, title, subtitle_url, poster_url, position_ms, duration_ms, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params.view_of(),
+    )?
+}
+
+pub fn db_get_watch_history(db_path: str, limit: i64) -> Vec<WatchHistoryEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let params: Vec<bsqlite.OwnedVal> = [.Int(limit)]
+    let rows = db.query_params(
+        "SELECT stream_url, title, subtitle_url, poster_url, position_ms, duration_ms, updated_at FROM watch_history ORDER BY updated_at DESC LIMIT ?1",
+        params.view_of(),
+    )?
+    let out: Vec<WatchHistoryEntry> = []
+    for r in 0..rows.len() {
+        out.push(WatchHistoryEntry {
+            stream_url: cell_str(rows, r, 0),
+            title: cell_str(rows, r, 1),
+            subtitle_url: cell_opt_str(rows, r, 2),
+            poster_url: cell_opt_str(rows, r, 3),
+            position_ms: cell_i64(rows, r, 4),
+            duration_ms: cell_i64(rows, r, 5),
+            updated_at: cell_i64(rows, r, 6),
+        })
+    }
+    move out
+}
+
+pub fn db_get_metadata(db_path: str, cache_key: str) -> Option<MetadataCacheEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let params: Vec<bsqlite.OwnedVal> = [v_text(cache_key)]
+    let rows = db.query_params(
+        "SELECT cache_key, poster_url, backdrop_url, overview, rating, cached_at FROM metadata_cache WHERE cache_key = ?1 LIMIT 1",
+        params.view_of(),
+    )?
+    if rows.is_empty() { return .None }
+    .Some(MetadataCacheEntry {
+        cache_key: cell_str(rows, 0, 0),
+        poster_url: cell_opt_str(rows, 0, 1),
+        backdrop_url: cell_opt_str(rows, 0, 2),
+        overview: cell_opt_str(rows, 0, 3),
+        rating: cell_opt_f64(rows, 0, 4),
+        cached_at: cell_i64(rows, 0, 5),
+    })
+}
+
+pub fn db_put_metadata(db_path: str, entry: MetadataCacheEntry) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(entry.cache_key),
+        v_opt_text(entry.poster_url.clone()),
+        v_opt_text(entry.backdrop_url.clone()),
+        v_opt_text(entry.overview.clone()),
+        v_opt_real(entry.rating),
+        .Int(entry.cached_at),
+    ]
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO metadata_cache (cache_key, poster_url, backdrop_url, overview, rating, cached_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params.view_of(),
+    )?
+}
+
+pub fn db_get_setting(db_path: str, key: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let params: Vec<bsqlite.OwnedVal> = [v_text(key)]
+    let rows = db.query_params("SELECT value FROM settings WHERE key = ?1 LIMIT 1", params.view_of())?
+    if rows.is_empty() { return "" }
+    cell_str(rows, 0, 0)
+}
+
+pub fn db_set_setting(db_path: str, key: str, value: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let params: Vec<bsqlite.OwnedVal> = [v_text(key), v_text(value)]
+    let _ = db.exec_params("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params.view_of())?
+}

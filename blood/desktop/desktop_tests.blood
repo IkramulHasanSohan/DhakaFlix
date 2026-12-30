@@ -1,0 +1,91 @@
+namespace dhakaflix_desktop
+
+test "desktop navigation back-stack steps through Detail, Browse folders, and Tabs back to Home" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("dhakaflix_ui_")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let db_path = std.path.join(dir.path(), "dhakaflix.db")
+        let s = init_state(db_path)
+
+        assert s.active_tab == .Home
+        assert !handle_back(mut s) // On Home, Back does not trap user
+
+        navigate_to_tab(mut s, .Browse)
+        s.browse_stack.push(BrowseLevel { title: "TV & Web Series", url: "http://172.16.50.12/DHAKA-FLIX-12/TV-WEB-Series/" })
+        s.browse_stack.push(BrowseLevel { title: "Severance", url: "http://172.16.50.12/DHAKA-FLIX-12/TV-WEB-Series/Severance/" })
+        navigate_to_tab(mut s, .Search)
+        s.selected_item = .Some(dhakaflix_core.MediaItem {
+            id: "1",
+            raw_name: "Severance (2022)",
+            title: "Severance",
+            category_id: "tv_web_series",
+            media_type: .Series,
+            url: "http://172.16.50.12/DHAKA-FLIX-12/TV-WEB-Series/Severance/",
+            is_directory: true,
+        })
+
+        // 1. Back closes Detail -> back to Search
+        assert handle_back(mut s)
+        assert s.selected_item.is_none()
+        assert s.active_tab == .Search
+
+        // 2. Back returns from Search -> Browse (preserving Browse folder stack!)
+        assert handle_back(mut s)
+        assert s.active_tab == .Browse
+        assert s.browse_stack.len() == 2
+
+        // 3. Back steps up Browse subfolder -> Browse root
+        assert handle_back(mut s)
+        assert s.browse_stack.len() == 1
+        assert handle_back(mut s)
+        assert s.browse_stack.is_empty()
+
+        // 4. Back from Browse root -> Home
+        assert handle_back(mut s)
+        assert s.active_tab == .Home
+
+        // 5. Back on Home returns false (lets OS minimize/close)
+        assert !handle_back(mut s)
+    }
+}
+
+test "desktop UI draws Home, Browse, Search, Detail, and Settings headlessly without errors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("dhakaflix_headless_")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let db_path = std.path.join(dir.path(), "dhakaflix.db")
+        let s = init_state(db_path)
+
+        let w = ui.Scene.open<Msg>(128, 1180.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let text = ui.OutlineText {}
+
+        // Draw Home
+        let _ = w.step_with(s, mut sh, text, draw)
+        // Draw Browse
+        s.active_tab = .Browse
+        let _ = w.step_with(s, mut sh, text, draw)
+        // Draw Search
+        s.active_tab = .Search
+        let _ = w.step_with(s, mut sh, text, draw)
+        // Draw Settings
+        s.active_tab = .Settings
+        let _ = w.step_with(s, mut sh, text, draw)
+        // Draw Detail
+        s.selected_item = .Some(dhakaflix_core.MediaItem {
+            id: "u1",
+            raw_name: "King (2026) 1080p",
+            title: "King",
+            year: .Some(2026),
+            quality: .Some("1080P"),
+            category_id: "hindi_movies",
+            media_type: .Movie,
+            url: "http://172.16.50.14/DHAKA-FLIX-14/Hindi%20Movies/(2026)/King/",
+            is_directory: true,
+            category_title: "Hindi Movies",
+            parent_path: "Hindi Movies › (2026)",
+        })
+        let _ = w.step_with(s, mut sh, text, draw)
+    }
+}

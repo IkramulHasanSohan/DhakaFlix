@@ -1,4 +1,4 @@
-name: Release DhakaFlix APK
+name: Release DhakaFlix (Android, macOS Apple Silicon, Windows x64)
 
 on:
   push:
@@ -7,15 +7,58 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release version tag (e.g. v1.0.0)'
+        description: 'Release version tag (e.g. v2.0.0)'
         required: true
-        default: 'v1.0.0'
+        default: 'v2.0.0'
 
 permissions:
   contents: write
 
+env:
+  BLOOD_VERSION: "0.0.28"
+
 jobs:
-  release:
+  resolve-version:
+    name: Resolve Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      tag_name: ${{ steps.version.outputs.tag_name }}
+      version_name: ${{ steps.version.outputs.version_name }}
+      version_code: ${{ steps.version.outputs.version_code }}
+    steps:
+      - name: Resolve version metadata from tag
+        id: version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+          fi
+          if [[ ! "${TAG}" =~ ^v[0-9]+(\.[0-9]+){0,2}(-.+)?$ ]]; then
+            echo "::error::Tag '${TAG}' must start with 'v' followed by a semantic version (e.g. v2.0.0)."
+            exit 1
+          fi
+
+          VERSION_NAME="${TAG#v}"
+          BASE_VERSION="${VERSION_NAME%%-*}"
+          IFS='.' read -r MAJOR MINOR PATCH <<< "${BASE_VERSION}"
+          MAJOR="${MAJOR//[^0-9]/}"
+          MINOR="${MINOR//[^0-9]/}"
+          PATCH="${PATCH//[^0-9]/}"
+          MAJOR="${MAJOR:-2}"
+          MINOR="${MINOR:-0}"
+          PATCH="${PATCH:-0}"
+          VERSION_CODE=$((10#$MAJOR * 10000 + 10#$MINOR * 100 + 10#$PATCH))
+
+          echo "tag_name=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version_name=${VERSION_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "version_code=${VERSION_CODE}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved ${TAG} -> versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}"
+
+  release-android:
+    name: Build Signed Android APK
+    needs: resolve-version
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -35,35 +78,32 @@ jobs:
             fi
           done
 
-      - name: Resolve version metadata from tag
-        id: version
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            TAG="${INPUT_TAG}"
-          fi
-          if [[ ! "${TAG}" =~ ^v[0-9]+(\.[0-9]+){0,2}(-.+)?$ ]]; then
-            echo "::error::Tag '${TAG}' must start with 'v' followed by a semantic version (e.g. v1.0.0)."
-            exit 1
-          fi
+          mkdir -p "${RUNNER_TEMP}/blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
+            | tar -xz -C "${RUNNER_TEMP}/blood"
+          BLOOD_BIN="$(find "${RUNNER_TEMP}/blood" -maxdepth 3 -type f -name blood | head -n 1)"
+          chmod +x "${BLOOD_BIN}"
+          echo "$(dirname "${BLOOD_BIN}")" >> "${GITHUB_PATH}"
 
-          VERSION_NAME="${TAG#v}"
-          BASE_VERSION="${VERSION_NAME%%-*}"
-          IFS='.' read -r MAJOR MINOR PATCH <<< "${BASE_VERSION}"
-          MAJOR="${MAJOR//[^0-9]/}"
-          MINOR="${MINOR//[^0-9]/}"
-          PATCH="${PATCH//[^0-9]/}"
-          MAJOR="${MAJOR:-1}"
-          MINOR="${MINOR:-0}"
-          PATCH="${PATCH:-0}"
-          VERSION_CODE=$((10#$MAJOR * 10000 + 10#$MINOR * 100 + 10#$PATCH))
+      - name: Test Blood engine & compile android-arm64 cdylib
+        working-directory: blood
+        run: |
+          blood check dhakaflix_core dhakaflix_ffi dhakaflix_desktop
+          blood test dhakaflix_core dhakaflix_ffi dhakaflix_desktop
 
-          echo "tag_name=${TAG}" >> "${GITHUB_OUTPUT}"
-          echo "version_name=${VERSION_NAME}" >> "${GITHUB_OUTPUT}"
-          echo "version_code=${VERSION_CODE}" >> "${GITHUB_OUTPUT}"
-          echo "Resolved ${TAG} -> versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}"
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "${NDK_DIR}" ] || [ ! -d "${NDK_DIR}" ]; then
+            NDK_DIR="$(find "${ANDROID_HOME}/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1)"
+          fi
+          export ANDROID_NDK_HOME="${NDK_DIR}"
+          mkdir -p ../app/src/main/jniLibs/arm64-v8a
+          blood build dhakaflix_ffi \
+            --target android-arm64 \
+            --emit cdylib \
+            --emit-header ../app/src/main/cpp/dhakaflix_blood.h \
+            -o ../app/src/main/jniLibs/arm64-v8a/libdhakaflix_blood.so
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -88,13 +128,13 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
-          APP_VERSION_NAME: ${{ steps.version.outputs.version_name }}
-          APP_VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          APP_VERSION_NAME: ${{ needs.resolve-version.outputs.version_name }}
+          APP_VERSION_CODE: ${{ needs.resolve-version.outputs.version_code }}
         run: gradle assembleRelease --stacktrace
 
-      - name: Verify APK signature & prepare release assets
+      - name: Verify APK signature & Blood native libs
         env:
-          TAG_NAME: ${{ steps.version.outputs.tag_name }}
+          TAG_NAME: ${{ needs.resolve-version.outputs.tag_name }}
         run: |
           APK_PATH="app/build/outputs/apk/release/app-release.apk"
           if [ ! -f "${APK_PATH}" ]; then
@@ -102,33 +142,208 @@ jobs:
             exit 1
           fi
 
+          unzip -l "${APK_PATH}" | grep -q "lib/arm64-v8a/libdhakaflix_blood.so"
+          unzip -l "${APK_PATH}" | grep -q "lib/arm64-v8a/libdhakaflix_jni.so"
+
           APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)"
           if [ -n "${APKSIGNER}" ]; then
             "${APKSIGNER}" verify --print-certs "${APK_PATH}"
           fi
 
-          OUT_APK="DhakaFlix-${TAG_NAME}.apk"
+          mkdir -p release-assets
+          OUT_APK="release-assets/DhakaFlix-${TAG_NAME}.apk"
           cp "${APK_PATH}" "${OUT_APK}"
-          sha256sum "${OUT_APK}" > "${OUT_APK}.sha256"
-          ls -lh "${OUT_APK}" "${OUT_APK}.sha256"
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.version.outputs.tag_name }}
-          name: DhakaFlix ${{ steps.version.outputs.tag_name }}
-          generate_release_notes: true
-          body: |
-            ### Download & Install
-            1. Download **`DhakaFlix-${{ steps.version.outputs.tag_name }}.apk`** below and install it on your Android device.
-            2. Connect to your ISP / BDIX Wi-Fi to browse, search, and stream DhakaFlix (`172.16.50.x`).
-            3. *(Optional)* Add a free TMDB v3 API key in **Settings** for HD posters, backdrops, synopses, and ratings.
-
-            > **Upgrading from an older Debug APK?** Uninstall the previous debug build once before installing this signed release APK. All future release updates will install smoothly in place without uninstalling.
-          files: |
-            DhakaFlix-${{ steps.version.outputs.tag_name }}.apk
-            DhakaFlix-${{ steps.version.outputs.tag_name }}.apk.sha256
+          (cd release-assets && sha256sum "DhakaFlix-${TAG_NAME}.apk" > "DhakaFlix-${TAG_NAME}.apk.sha256")
+          ls -lh release-assets/
 
       - name: Clean up temporary keystore
         if: always()
         run: rm -f "${RUNNER_TEMP}/dhakaflix-release.jks"
+
+      - name: Upload Android release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: release-assets/*
+
+  release-macos:
+    name: Build Apple Silicon macOS App
+    needs: resolve-version
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (macos-arm64)
+        run: |
+          mkdir -p "${RUNNER_TEMP}/blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz" \
+            | tar -xz -C "${RUNNER_TEMP}/blood"
+          BLOOD_BIN="$(find "${RUNNER_TEMP}/blood" -maxdepth 3 -type f -name blood | head -n 1)"
+          chmod +x "${BLOOD_BIN}"
+          echo "$(dirname "${BLOOD_BIN}")" >> "${GITHUB_PATH}"
+
+      - name: Test & build Apple Silicon macOS .app bundle
+        working-directory: blood
+        env:
+          TAG_NAME: ${{ needs.resolve-version.outputs.tag_name }}
+          VERSION_NAME: ${{ needs.resolve-version.outputs.version_name }}
+          VERSION_CODE: ${{ needs.resolve-version.outputs.version_code }}
+        run: |
+          blood check dhakaflix_core dhakaflix_desktop
+          blood test dhakaflix_core dhakaflix_desktop
+
+          mkdir -p ../release-assets dist
+          blood build dhakaflix_desktop.main -o dist/DhakaFlix
+
+          ICONSET="${RUNNER_TEMP}/DhakaFlix.iconset"
+          SRC_PNG="desktop/assets/dhakaflix_icon_512.png"
+          mkdir -p "${ICONSET}"
+          sips -z 16 16     "${SRC_PNG}" --out "${ICONSET}/icon_16x16.png" >/dev/null
+          sips -z 32 32     "${SRC_PNG}" --out "${ICONSET}/icon_16x16@2x.png" >/dev/null
+          sips -z 32 32     "${SRC_PNG}" --out "${ICONSET}/icon_32x32.png" >/dev/null
+          sips -z 64 64     "${SRC_PNG}" --out "${ICONSET}/icon_32x32@2x.png" >/dev/null
+          sips -z 128 128   "${SRC_PNG}" --out "${ICONSET}/icon_128x128.png" >/dev/null
+          sips -z 256 256   "${SRC_PNG}" --out "${ICONSET}/icon_128x128@2x.png" >/dev/null
+          sips -z 256 256   "${SRC_PNG}" --out "${ICONSET}/icon_256x256.png" >/dev/null
+          sips -z 512 512   "${SRC_PNG}" --out "${ICONSET}/icon_256x256@2x.png" >/dev/null
+          sips -z 512 512   "${SRC_PNG}" --out "${ICONSET}/icon_512x512.png" >/dev/null
+          cp "${SRC_PNG}" "${ICONSET}/icon_512x512@2x.png"
+          iconutil -c icns "${ICONSET}" -o "${RUNNER_TEMP}/DhakaFlix.icns"
+
+          APP="dist/DhakaFlix.app"
+          rm -rf "${APP}"
+          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
+          cp dist/DhakaFlix "${APP}/Contents/MacOS/DhakaFlix"
+          chmod +x "${APP}/Contents/MacOS/DhakaFlix"
+          cp "${RUNNER_TEMP}/DhakaFlix.icns" "${APP}/Contents/Resources/DhakaFlix.icns"
+
+          cat > "${APP}/Contents/Info.plist" << PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleDevelopmentRegion</key>
+              <string>en</string>
+              <key>CFBundleDisplayName</key>
+              <string>DhakaFlix</string>
+              <key>CFBundleExecutable</key>
+              <string>DhakaFlix</string>
+              <key>CFBundleIconFile</key>
+              <string>DhakaFlix</string>
+              <key>CFBundleIdentifier</key>
+              <string>com.dhakaflix.desktop</string>
+              <key>CFBundleInfoDictionaryVersion</key>
+              <string>6.0</string>
+              <key>CFBundleName</key>
+              <string>DhakaFlix</string>
+              <key>CFBundlePackageType</key>
+              <string>APPL</string>
+              <key>CFBundleShortVersionString</key>
+              <string>${VERSION_NAME}</string>
+              <key>CFBundleVersion</key>
+              <string>${VERSION_CODE}</string>
+              <key>LSMinimumSystemVersion</key>
+              <string>13.0</string>
+              <key>NSHighResolutionCapable</key>
+              <true/>
+              <key>NSAppTransportSecurity</key>
+              <dict>
+                  <key>NSAllowsArbitraryLoads</key>
+                  <true/>
+                  <key>NSAllowsLocalNetworking</key>
+                  <true/>
+              </dict>
+          </dict>
+          </plist>
+          PLIST
+
+          codesign --force --deep --sign - "${APP}"
+          ZIP_NAME="DhakaFlix-${TAG_NAME}-macos-arm64.zip"
+          ditto -c -k --sequesterRsrc --keepParent "${APP}" "../release-assets/${ZIP_NAME}"
+          (cd ../release-assets && shasum -a 256 "${ZIP_NAME}" > "${ZIP_NAME}.sha256")
+          ls -lh ../release-assets/
+
+      - name: Upload macOS release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: release-assets/*
+
+  release-windows:
+    name: Build Windows x64 App
+    needs: resolve-version
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC / Windows SDK environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (windows-x86_64)
+        shell: pwsh
+        run: |
+          $zipPath = "$env:RUNNER_TEMP\blood.zip"
+          $outDir = "$env:RUNNER_TEMP\blood"
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip" -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $outDir -Force
+          $bloodExe = Get-ChildItem -Path $outDir -Filter "blood.exe" -Recurse | Select-Object -First 1
+          $bloodExe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Test & build Windows x64 executable
+        working-directory: blood
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ needs.resolve-version.outputs.tag_name }}
+        run: |
+          blood check dhakaflix_core dhakaflix_desktop
+          blood test dhakaflix_core dhakaflix_desktop
+
+          New-Item -ItemType Directory -Force -Path ..\release-assets, dist | Out-Null
+          blood build dhakaflix_desktop.main -o dist\DhakaFlix.exe
+
+          $zipName = "DhakaFlix-$env:TAG_NAME-windows-x64.zip"
+          $zipPath = "..\release-assets\$zipName"
+          Compress-Archive -Path dist\DhakaFlix.exe -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zipName" | Out-File -FilePath "$zipPath.sha256" -Encoding ascii -NoNewline
+          Get-ChildItem ..\release-assets
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: release-assets/*
+
+  publish-release:
+    name: Publish Multi-Platform GitHub Release
+    needs: [resolve-version, release-android, release-macos, release-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform release assets
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh release-assets/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve-version.outputs.tag_name }}
+          name: DhakaFlix ${{ needs.resolve-version.outputs.tag_name }}
+          generate_release_notes: true
+          body: |
+            ### Downloads (Powered by the Blood Programming Language)
+            - **Android (APK, signed):** `DhakaFlix-${{ needs.resolve-version.outputs.tag_name }}.apk` — updates smoothly in place over previous signed releases (`v1.0.0` / `v1.0.1`). Includes native `arm64-v8a` Blood core engine (`libdhakaflix_blood.so`).
+            - **macOS (Apple Silicon M1/M2/M3/M4):** `DhakaFlix-${{ needs.resolve-version.outputs.tag_name }}-macos-arm64.zip` — unzip and move `DhakaFlix.app` to `/Applications` (on first launch, right-click → **Open** or clear quarantine via `xattr -dr com.apple.quarantine /Applications/DhakaFlix.app`). Native Blood Metal GPU app.
+            - **Windows (x64):** `DhakaFlix-${{ needs.resolve-version.outputs.tag_name }}-windows-x64.zip` — unzip and run `DhakaFlix.exe`. Native Blood Direct3D 12 + DirectWrite desktop app.
+
+            ### Notes
+            - Connect to your ISP / BDIX Wi-Fi to browse, search, and stream DhakaFlix (`172.16.50.x`).
+            - *(Optional)* Add a free TMDB v3 API key in **Settings** for HD posters, backdrops, synopses, and ratings.
+            - On macOS and Windows, streams open in **IINA**, **VLC**, **mpv**, or your system default player (configurable in **Settings**) with auto-detected subtitles.
+          files: release-assets/*

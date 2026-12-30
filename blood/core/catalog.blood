@@ -1,0 +1,146 @@
+namespace dhakaflix_core
+
+pub const PORTAL_URL: str = "http://172.16.50.4/"
+
+pub fn storage_roots() -> Vec<str> {
+    [
+        "http://172.16.50.14/DHAKA-FLIX-14/",
+        "http://172.16.50.12/DHAKA-FLIX-12/",
+        "http://172.16.50.10/DHAKA-FLIX-10/",
+        "http://172.16.50.7/DHAKA-FLIX-7/",
+    ]
+}
+
+pub fn catalog_categories() -> Vec<CategoryConfig> {
+    [
+        CategoryConfig {
+            id: "english_1080p",
+            title: "English Movies (1080p)",
+            url: "http://172.16.50.14/DHAKA-FLIX-14/English%20Movies%20%281080p%29/",
+            media_type: .Movie,
+            has_year_folders: true,
+        },
+        CategoryConfig {
+            id: "hindi_movies",
+            title: "Hindi Movies",
+            url: "http://172.16.50.14/DHAKA-FLIX-14/Hindi%20Movies/",
+            media_type: .Movie,
+            has_year_folders: true,
+        },
+        CategoryConfig {
+            id: "tv_web_series",
+            title: "TV & Web Series",
+            url: "http://172.16.50.12/DHAKA-FLIX-12/TV-WEB-Series/",
+            media_type: .Series,
+            has_year_folders: false,
+        },
+        CategoryConfig {
+            id: "korean_series",
+            title: "Korean TV & Web Series",
+            url: "http://172.16.50.14/DHAKA-FLIX-14/KOREAN%20TV%20%26%20WEB%20Series/",
+            media_type: .Series,
+            has_year_folders: false,
+        },
+        CategoryConfig {
+            id: "anime_series",
+            title: "Anime & Cartoon Series",
+            url: "http://172.16.50.10/DHAKA-FLIX-10/Anime%20%26%20Cartoon%20TV%20Series/",
+            media_type: .Series,
+            has_year_folders: false,
+        },
+        CategoryConfig {
+            id: "south_movies",
+            title: "South Indian Movies",
+            url: "http://172.16.50.14/DHAKA-FLIX-14/SOUTH%20INDIAN%20MOVIES/South%20Movies/",
+            media_type: .Movie,
+            has_year_folders: true,
+        },
+        CategoryConfig {
+            id: "south_hindi_dubbed",
+            title: "South Indian (Hindi Dubbed)",
+            url: "http://172.16.50.14/DHAKA-FLIX-14/SOUTH%20INDIAN%20MOVIES/Hindi%20Dubbed/",
+            media_type: .Movie,
+            has_year_folders: true,
+        },
+        CategoryConfig {
+            id: "animation_1080p",
+            title: "Animation Movies (1080p)",
+            url: "http://172.16.50.14/DHAKA-FLIX-14/Animation%20Movies%20%281080p%29/",
+            media_type: .Movie,
+            has_year_folders: true,
+        },
+        CategoryConfig {
+            id: "kolkata_bangla",
+            title: "Kolkata Bangla Movies",
+            url: "http://172.16.50.7/DHAKA-FLIX-7/Kolkata%20Bangla%20Movies/",
+            media_type: .Movie,
+            has_year_folders: true,
+        },
+        CategoryConfig {
+            id: "imdb_top_250",
+            title: "IMDb Top 250",
+            url: "http://172.16.50.14/DHAKA-FLIX-14/IMDb%20Top-250%20Movies/",
+            media_type: .Movie,
+            has_year_folders: false,
+        },
+        CategoryConfig {
+            id: "english_movies",
+            title: "English Movies (Archive)",
+            url: "http://172.16.50.7/DHAKA-FLIX-7/English%20Movies/",
+            media_type: .Movie,
+            has_year_folders: true,
+        },
+        CategoryConfig {
+            id: "foreign_movies",
+            title: "Foreign Language Movies",
+            url: "http://172.16.50.7/DHAKA-FLIX-7/Foreign%20Language%20Movies/",
+            media_type: .Movie,
+            has_year_folders: true,
+        },
+        CategoryConfig {
+            id: "documentary",
+            title: "Documentaries",
+            url: "http://172.16.50.10/DHAKA-FLIX-10/Documentary/",
+            media_type: .Other,
+            has_year_folders: false,
+        },
+    ]
+}
+
+pub fn find_category_by_id(id: str) -> Option<CategoryConfig> {
+    let cats = catalog_categories()
+    for i in 0..cats.len() {
+        if cats[i].id == id {
+            return .Some(cats[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn find_category_by_url(url: str) -> Option<CategoryConfig> {
+    let decoded_url = std.text.ascii_lower_str(normalize_url_for_comparison(url))
+    let cats = catalog_categories()
+    let best: Option<CategoryConfig> = .None
+    let best_len: u64 = 0
+    for i in 0..cats.len() {
+        let cat_norm = std.text.ascii_lower_str(normalize_url_for_comparison(cats[i].url))
+        if decoded_url.starts_with(cat_norm) && cat_norm.len() > best_len {
+            best_len = cat_norm.len()
+            best = .Some(cats[i].clone())
+        }
+    }
+    move best
+}
+
+pub fn infer_media_type(folder_name: str) -> MediaType {
+    let lower = std.text.ascii_lower_str(folder_name)
+    if lower.contains("series") || lower.contains("tv") || lower.contains("drama") ||
+        lower.contains("anime") || lower.contains("cartoon") || lower.contains("natok") {
+        return .Series
+    }
+    if lower.contains("movie") || lower.contains("film") || lower.contains("imdb") ||
+        lower.contains("cinema") || lower.contains("dubbed") {
+        return .Movie
+    }
+    .Other
+}

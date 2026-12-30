@@ -1,0 +1,695 @@
+namespace dhakaflix_core
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+fn to_upper_ascii(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+pub fn decode_path(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == '%' && i + 2 < n {
+            let hi = hex_val(raw.byte(i + 1))
+            let lo = hex_val(raw.byte(i + 2))
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push_byte((h << 4u8) | l)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() catch { _ => raw.clone() }
+}
+
+pub fn decode_name(raw_href: str) -> str {
+    let trimmed = trim_trailing_slashes(raw_href)
+    let last_slash = find_last_byte(trimmed, '/')
+    let seg = if last_slash is .Some(idx) {
+        trimmed[idx + 1..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    decode_path(seg)
+}
+
+pub fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+pub fn find_last_byte(s: str, target: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn normalize_url_for_comparison(url: str) -> str {
+    let decoded = decode_path(url.trim())
+    let stripped = trim_trailing_slashes(decoded)
+    "${stripped}/"
+}
+
+pub fn url_origin(url: str) -> str {
+    let scheme_end = url.find("://") catch { _ => return "" }
+    let after_scheme = scheme_end + 3
+    let slash = url.find_from("/", after_scheme) catch { _ => return url.clone() }
+    url[0..slash].clone()
+}
+
+pub fn url_raw_path(url: str) -> str {
+    let scheme_end = url.find("://") catch { _ => return url.clone() }
+    let after_scheme = scheme_end + 3
+    let slash = url.find_from("/", after_scheme) catch { _ => return "/" }
+    let rest = url[slash..url.len()].clone()
+    let q = rest.find("?") catch { _ => rest.len() }
+    let p = rest[0..q].clone()
+    if p.is_empty() { "/" } else { p }
+}
+
+pub fn is_video_file(name: str) -> bool {
+    let dot = find_last_byte(name, '.')
+    let .Some(idx) = dot else { return false }
+    let raw_ext = name[idx + 1..name.len()].clone()
+    let ext = std.text.ascii_lower_str(raw_ext)
+    match ext {
+        "mp4" | "mkv" | "avi" | "webm" | "mov" | "m4v" | "ts" => true
+        _ => false
+    }
+}
+
+pub fn is_subtitle_file(name: str) -> bool {
+    let dot = find_last_byte(name, '.')
+    let .Some(idx) = dot else { return false }
+    let raw_ext = name[idx + 1..name.len()].clone()
+    let ext = std.text.ascii_lower_str(raw_ext)
+    match ext {
+        "srt" | "vtt" | "ass" | "ssa" => true
+        _ => false
+    }
+}
+
+pub fn is_non_media_folder(name: str) -> bool {
+    let stripped = trim_trailing_slashes(name.trim())
+    let clean = std.text.ascii_lower_str(stripped)
+    if clean.is_empty() || clean.starts_with(".") { return true }
+    match clean {
+        "_h5ai" | "subs" | "subtitles" | "subtitle" | "sample" | "samples" |
+        "extras" | "featurettes" | "trailers" | "trailer" | "software" | "softwares" |
+        "games" | "pc games" | "mobile games" | "android games" | "apps" | "apk" |
+        "os" | "operating system" | "drivers" | "tutorials" | "tutorial" | "ebooks" |
+        "books" | "comics" | "wallpapers" | "music" | "audio" | "mp3" | "songs" |
+        "iso" | "temp" | "tmp" => return true
+        _ => {}
+    }
+    let norm = normalize_for_search(clean)
+    let padded = " ${norm} "
+    padded.contains(" software ") || padded.contains(" softwares ") ||
+        padded.contains(" pc game ") || padded.contains(" pc games ") ||
+        padded.contains(" mobile games ") || padded.contains(" android games ") ||
+        padded.contains(" drivers ") || padded.contains(" operating system ") ||
+        padded.contains(" ebooks ") || padded.contains(" wallpapers ") ||
+        padded.contains(" tutorials ") || padded.contains(" courses ") ||
+        padded.contains(" apk ") || padded.contains(" mp3 ")
+}
+
+pub fn is_season_folder(name: str) -> bool {
+    let stripped = trim_trailing_slashes(name.trim())
+    let clean = std.text.ascii_lower_str(stripped)
+    if clean.is_empty() { return false }
+    let prefixes: [str; 8] = ["season", "series", "book", "part", "volume", "vol", "disc", "cd"]
+    for p in prefixes {
+        if clean.starts_with(p) && clean.len() > p.len() {
+            let rest = clean[p.len()..clean.len()].trim()
+            if !rest.is_empty() && is_ascii_digit(rest.byte(0)) {
+                return true
+            }
+        }
+    }
+    // Check S01 / S1 / S01-S03
+    if clean.byte(0) == 's' && clean.len() >= 2 && is_ascii_digit(clean.byte(1)) {
+        let i: u64 = 1
+        while i < clean.len() && is_ascii_digit(clean.byte(i)) { i += 1 }
+        if i == clean.len() { return true }
+        let rem = clean[i..clean.len()].trim()
+        if rem.starts_with("-") || rem.starts_with("–") || rem.starts_with("—") {
+            return true
+        }
+    }
+    false
+}
+
+fn parse_4digit_year_at(s: str, pos: u64) -> Option<i64> {
+    if pos + 4 > s.len() { return .None }
+    let b0 = s.byte(pos)
+    let b1 = s.byte(pos + 1)
+    let b2 = s.byte(pos + 2)
+    let b3 = s.byte(pos + 3)
+    let valid_century = (b0 == '1' && b1 == '9') || (b0 == '2' && b1 == '0')
+    if !valid_century || !is_ascii_digit(b2) || !is_ascii_digit(b3) {
+        return .None
+    }
+    // Check word boundaries
+    if pos > 0 && is_ascii_alnum(s.byte(pos - 1)) { return .None }
+    if pos + 4 < s.len() && is_ascii_alnum(s.byte(pos + 4)) { return .None }
+    let y = std.num.parse_i64(s[pos..pos + 4]) catch { _ => return .None }
+    .Some(y)
+}
+
+pub fn extract_year_bucket(folder_name: str) -> Option<i64> {
+    let trimmed = folder_name.trim()
+    let i: u64 = 0
+    if i < trimmed.len() && trimmed.byte(i) == '(' { i += 1 }
+    while i < trimmed.len() && trimmed.byte(i) == ' ' { i += 1 }
+    parse_4digit_year_at(trimmed, i)
+}
+
+pub fn is_year_bucket_folder(name: str) -> bool {
+    let stripped = trim_trailing_slashes(name.trim())
+    let clean = std.text.ascii_lower_str(stripped)
+    if clean.is_empty() { return false }
+    if clean.starts_with("before ") {
+        let rest = clean[7..clean.len()].trim()
+        return parse_4digit_year_at(rest, 0).is_some() && rest.len() == 4
+    }
+    let y = extract_year_bucket(clean)
+    if y.is_none() { return false }
+    // Ensure remaining tokens are only year-range / era words (not a movie title like "2012 (2009)" or "1917 (2019)")
+    let norm = normalize_for_search(clean)
+    let parts = norm.split(" ")
+    let year_count: u64 = 0
+    for i in 0..parts.len() {
+        let tok = parts[i]
+        if tok.is_empty() { continue }
+        if tok.len() == 4 && parse_4digit_year_at(tok, 0).is_some() {
+            year_count += 1
+            continue
+        }
+        match tok {
+            "before" | "earlier" | "older" | "and" | "to" | "s" => continue
+            _ => {
+                // Allow "1990s" / "2000s"
+                if tok.len() == 5 && tok.ends_with("s") && parse_4digit_year_at(tok[0..4], 0).is_some() {
+                    year_count += 1
+                    continue
+                }
+                return false
+            }
+        }
+    }
+    // Single year "(2025)" or range "1990-1999" (distinguished from "2012 (2009)" by checking for separator vs space+paren)
+    if year_count == 1 { return true }
+    if year_count == 2 {
+        return clean.contains("-") || clean.contains("–") || clean.contains("—") || clean.contains("to") || clean.contains("&")
+    }
+    false
+}
+
+fn replace_dashes_with_hyphen(s: str) -> str {
+    s.replace("—", "-")
+        .replace("–", "-")
+        .replace("―", "-")
+        .replace("−", "-")
+}
+
+pub fn is_alpha_range_bucket_folder(name: str) -> bool {
+    let stripped = trim_trailing_slashes(name.trim())
+    let trimmed = replace_dashes_with_hyphen(stripped)
+    if trimmed.is_empty() { return false }
+
+    // Strip wrapping parens/brackets/spaces for single-letter check
+    let inner = trimmed.trim()
+    if inner.len() >= 2 && ((inner.starts_with("(") && inner.ends_with(")")) || (inner.starts_with("[") && inner.ends_with("]"))) {
+        inner = inner[1..inner.len() - 1].trim()
+    }
+    if inner.len() == 1 && (is_ascii_alpha(inner.byte(0)) || inner.byte(0) == '#') {
+        return true
+    }
+
+    // Scan for standalone single-char range like A-L, M-R, S-Z, 0-9 (with optional spaces around '-')
+    let n = trimmed.len()
+    let i: u64 = 0
+    while i < n {
+        if trimmed.byte(i) == '-' {
+            // Find char immediately before '-' (skipping spaces)
+            let left = i
+            while left > 0 && trimmed.byte(left - 1) == ' ' { left -= 1 }
+            // Find char immediately after '-' (skipping spaces)
+            let right = i + 1
+            while right < n && trimmed.byte(right) == ' ' { right += 1 }
+            if left > 0 && right < n {
+                let lc = trimmed.byte(left - 1)
+                let rc = trimmed.byte(right)
+                let left_boundary = (left == 1) || !is_ascii_alnum(trimmed.byte(left - 2))
+                let right_boundary = (right + 1 == n) || !is_ascii_alnum(trimmed.byte(right + 1))
+                if left_boundary && right_boundary {
+                    let lu = to_upper_ascii(lc)
+                    let ru = to_upper_ascii(rc)
+                    let is_alpha_range = lu >= 'A' && lu <= 'Z' && ru >= 'A' && ru <= 'Z' && lu < ru
+                    let is_digit_range = lu == '0' && ru == '9'
+                    if is_alpha_range || is_digit_range {
+                        return true
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn has_title_with_release_year(name: str) -> bool {
+    let i: u64 = 2
+    while i + 4 <= name.len() {
+        if parse_4digit_year_at(name, i).is_some() {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn is_language_country_bucket(lower: str) -> bool {
+    match lower {
+        "english" | "hindi" | "bangla" | "bengali" | "korean" | "japanese" | "chinese" |
+        "tamil" | "telugu" | "malayalam" | "kannada" | "punjabi" | "marathi" | "gujarati" |
+        "turkish" | "iranian" | "persian" | "spanish" | "french" | "german" | "italian" |
+        "russian" | "thai" | "indonesian" | "arabic" | "pakistani" | "bangladeshi" |
+        "swedish" | "danish" | "norwegian" | "polish" | "dutch" | "portuguese" | "mexican" |
+        "brazilian" | "vietnamese" | "filipino" | "taiwanese" | "hong kong" | "foreign" |
+        "south" | "indian" | "animation" | "animated" | "anime" | "cartoon" | "documentary" |
+        "documentaries" | "action" | "horror" | "comedy" | "sci-fi" | "thriller" | "romance" |
+        "drama" | "crime" | "adventure" | "fantasy" | "mystery" | "biography" | "history" |
+        "war" | "sports" | "musical" | "family" | "kids" | "stand-up" | "others" | "all" => true
+        _ => false
+    }
+}
+
+fn has_bucket_category_keyword(name: str) -> bool {
+    let norm = normalize_for_search(name)
+    let padded = " ${norm} "
+    let keywords: [str; 32] = [
+        " movies ", " movie ", " films ", " tv series ", " web series ", " mini series ",
+        " series ", " k drama ", " kdrama ", " dramas ", " drama ", " anime ", " cartoon ",
+        " cartoons ", " natok ", " telefilm ", " dubbed ", " dual audio ", " collections ",
+        " collection ", " 4k ", " uhd ", " 1080p ", " 720p ", " hevc ", " 3d ",
+        " documentary ", " documentaries ", " wwe ", " wrestling ", " hollywood ", " bollywood ",
+    ]
+    for kw in keywords {
+        if padded.contains(kw) {
+            return true
+        }
+    }
+    padded.contains(" south indian ") || padded.contains(" foreign language ") ||
+        padded.contains(" imdb top ") || padded.contains(" kolkata ") ||
+        padded.contains(" animation ") || padded.contains(" animated ") ||
+        padded.contains(" tv shows ") || padded.contains(" award shows ")
+}
+
+pub fn is_candidate_bucket_folder(name: str, depth: u64, category_has_year_folders: bool) -> bool {
+    let trimmed = trim_trailing_slashes(name.trim())
+    if trimmed.is_empty() || depth >= 2 { return false }
+    if is_non_media_folder(trimmed) || is_season_folder(trimmed) { return false }
+
+    if is_year_bucket_folder(trimmed) { return true }
+    if is_alpha_range_bucket_folder(trimmed) { return true }
+
+    if depth == 0 {
+        if category_has_year_folders && extract_year_bucket(trimmed).is_some() && trimmed.len() <= 24 {
+            return true
+        }
+        let lower = std.text.ascii_lower_str(trimmed)
+        if is_language_country_bucket(lower) { return true }
+        if !has_title_with_release_year(trimmed) && has_bucket_category_keyword(trimmed) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn normalize_for_search(text: str) -> str {
+    let lower = std.text.ascii_lower_str(text)
+    let out = std.bytes.Bytes.with_capacity(lower.len())
+    let prev_space = true
+    let i: u64 = 0
+    while i < lower.len() {
+        let b = lower.byte(i)
+        if is_ascii_alnum(b) || b >= 128u8 {
+            out.push_byte(b)
+            prev_space = false
+        } else if !prev_space {
+            out.push_byte(' ')
+            prev_space = true
+        }
+        i += 1
+    }
+    let s = out.to_str() catch { _ => "" }
+    s.trim()
+}
+
+pub fn build_search_text(
+    clean_title: str,
+    raw_name: str,
+    year: Option<i64>,
+    quality: Option<str>,
+    category_title: str,
+    parent_path: str,
+) -> str {
+    let norm_title = normalize_for_search(clean_title)
+    let compact_title = norm_title.replace(" ", "")
+    let norm_raw = normalize_for_search(raw_name)
+    let compact_raw = norm_raw.replace(" ", "")
+    let norm_cat = normalize_for_search(category_title)
+    let norm_parent = normalize_for_search(parent_path)
+
+    let parts: Vec<str> = []
+    if !norm_title.is_empty() { parts.push(norm_title.clone()) }
+    if !compact_title.is_empty() && compact_title != norm_title { parts.push(compact_title.clone()) }
+    if !norm_raw.is_empty() && norm_raw != norm_title { parts.push(norm_raw.clone()) }
+    if !compact_raw.is_empty() && compact_raw != compact_title && compact_raw != norm_raw {
+        parts.push(compact_raw)
+    }
+    if year is .Some(y) { parts.push("${y}") }
+    if quality is .Some(q) {
+        let ql = std.text.ascii_lower_str(q)
+        if !ql.is_empty() { parts.push(ql) }
+    }
+    if !norm_cat.is_empty() { parts.push(norm_cat) }
+    if !norm_parent.is_empty() { parts.push(norm_parent) }
+    std.text.join(parts, " ")
+}
+
+pub fn build_parent_breadcrumb(full_url: str, fallback_category: str) -> str {
+    let path = trim_trailing_slashes(url_raw_path(full_url))
+    let raw_segs = path.split("/")
+    let segs: Vec<str> = []
+    for i in 0..raw_segs.len() {
+        if !raw_segs[i].is_empty() {
+            segs.push(decode_path(raw_segs[i]))
+        }
+    }
+    if segs.len() <= 2 {
+        return fallback_category.clone()
+    }
+    let middle: Vec<str> = []
+    for i in 1..(segs.len() - 1) {
+        middle.push(segs[i].clone())
+    }
+    if middle.is_empty() { fallback_category.clone() } else { std.text.join(middle, " › ") }
+}
+
+fn find_quality_tag(normalized: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(normalized)
+    let padded = " ${lower} "
+    let tags: [(str, str); 14] = [
+        (" 2160p ", "2160P"),
+        (" 4k ", "4K"),
+        (" 1080p ", "1080P"),
+        (" 720p ", "720P"),
+        (" 480p ", "480P"),
+        (" bluray ", "BLURAY"),
+        (" webrip ", "WEBRIP"),
+        (" web-dl ", "WEB-DL"),
+        (" hdrip ", "HDRIP"),
+        (" brrip ", "BRRIP"),
+        (" hevc ", "HEVC"),
+        (" x265 ", "X265"),
+        (" x264 ", "X264"),
+        (" web ", "WEB"),
+    ]
+    for pair in tags {
+        if padded.contains(pair.0) {
+            return .Some(pair.1.clone())
+        }
+    }
+    // Also check inside brackets like (1080p) or [720p]
+    let clean = normalize_for_search(normalized)
+    let cp = " ${clean} "
+    if cp.contains(" 2160p ") { return .Some("2160P") }
+    if cp.contains(" 4k ") { return .Some("4K") }
+    if cp.contains(" 1080p ") { return .Some("1080P") }
+    if cp.contains(" 720p ") { return .Some("720P") }
+    if cp.contains(" 480p ") { return .Some("480P") }
+    .None
+}
+
+fn strip_extension(raw_name: str) -> str {
+    let dot = find_last_byte(raw_name, '.')
+    let .Some(idx) = dot else { return raw_name.clone() }
+    let ext_len = raw_name.len() - idx - 1
+    if ext_len >= 2 && ext_len <= 4 {
+        let all_alnum = true
+        for j in (idx + 1)..raw_name.len() {
+            if !is_ascii_alnum(raw_name.byte(j)) {
+                all_alnum = false
+                break
+            }
+        }
+        if all_alnum {
+            return raw_name[0..idx].clone()
+        }
+    }
+    raw_name.clone()
+}
+
+fn strip_closed_brackets(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '(' || b == '[' || b == '{' {
+            let close: u8 = if b == '(' { ')' } else if b == '[' { ']' } else { '}' }
+            let j = i + 1
+            let found = false
+            while j < n {
+                if s.byte(j) == close {
+                    found = true
+                    break
+                }
+                j += 1
+            }
+            if found {
+                out.push_byte(' ')
+                i = j + 1
+                continue
+            }
+            // Unclosed bracket to end of string: strip everything from here onward!
+            break
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+fn cut_at_junk_tag(s: str) -> str {
+    let lower = std.text.ascii_lower_str(s)
+    let tags: [str; 22] = [
+        "1080p", "720p", "480p", "2160p", "4k", "bluray", "brrip", "webrip",
+        "web-dl", "hdrip", "dvdrip", "x264", "x265", "hevc", "10bit", "aac",
+        "ac3", "dts", "dual audio", "esub", "yify", "yts",
+    ]
+    let earliest = s.len()
+    for tag in tags {
+        let pos: u64 = 0
+        while pos < lower.len() {
+            let found = lower.find_from(tag, pos) catch { _ => break }
+            let before_ok = (found == 0) || !is_ascii_alnum(lower.byte(found - 1))
+            let after_idx = found + tag.len()
+            let after_ok = (after_idx == lower.len()) || !is_ascii_alnum(lower.byte(after_idx))
+            if before_ok && after_ok && found < earliest {
+                earliest = found
+                break
+            }
+            pos = found + 1
+        }
+    }
+    s[0..earliest].clone()
+}
+
+fn trim_trailing_punct(s: str) -> str {
+    let clean = replace_dashes_with_hyphen(s)
+    let end = clean.len()
+    while end > 0 {
+        let b = clean.byte(end - 1)
+        if b == ' ' || b == '-' || b == ':' || b == ';' || b == ',' || b == '(' || b == '[' || b == '{' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    clean[0..end].clone()
+}
+
+fn collapse_spaces(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_space = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    let res = out.to_str() catch { _ => s.clone() }
+    res.trim()
+}
+
+pub fn parse_title(raw_name: str) -> ParsedTitle {
+    let without_ext = strip_extension(raw_name)
+    let replaced = without_ext.replace(".", " ").replace("_", " ")
+    let normalized = replaced.trim().clone()
+
+    // Find last 4-digit year (19xx or 20xx)
+    let year: Option<i64> = .None
+    let last_year_pos: Option<u64> = .None
+    let i: u64 = 0
+    while i + 4 <= normalized.len() {
+        let y = parse_4digit_year_at(normalized, i)
+        if y is .Some(yv) {
+            year = .Some(yv)
+            last_year_pos = .Some(i)
+        }
+        i += 1
+    }
+
+    let quality = find_quality_tag(normalized)
+
+    // Parse S01E02 if present
+    let season: Option<i64> = .None
+    let episode: Option<i64> = .None
+    let lower = std.text.ascii_lower_str(normalized)
+    let k: u64 = 0
+    while k + 4 <= lower.len() {
+        if lower.byte(k) == 's' && is_ascii_digit(lower.byte(k + 1)) {
+            let s_end = k + 1
+            while s_end < lower.len() && is_ascii_digit(lower.byte(s_end)) && s_end - k <= 2 {
+                s_end += 1
+            }
+            if s_end < lower.len() && lower.byte(s_end) == 'e' && s_end + 1 < lower.len() && is_ascii_digit(lower.byte(s_end + 1)) {
+                let e_end = s_end + 1
+                while e_end < lower.len() && is_ascii_digit(lower.byte(e_end)) && e_end - s_end <= 2 {
+                    e_end += 1
+                }
+                let s_val: Option<i64> = try { Option.Some(std.num.parse_i64(lower[k + 1..s_end])?) } catch { _ => Option.None }
+                let e_val: Option<i64> = try { Option.Some(std.num.parse_i64(lower[s_end + 1..e_end])?) } catch { _ => Option.None }
+                season = s_val
+                episode = e_val
+                break
+            }
+        }
+        k += 1
+    }
+
+    let title = normalized.clone()
+    if last_year_pos is .Some(ypos) && ypos > 1 {
+        title = title[0..ypos].clone()
+    }
+    title = cut_at_junk_tag(title)
+    title = strip_closed_brackets(title)
+    title = trim_trailing_punct(title)
+    title = collapse_spaces(title)
+    if title.is_empty() {
+        title = normalized.clone()
+    }
+
+    ParsedTitle {
+        clean_title: title.clone(),
+        year,
+        quality,
+        season,
+        episode,
+    }
+}
+
+pub fn score_match(
+    clean_title: str,
+    raw_name: str,
+    search_text: str,
+    is_directory: bool,
+    norm_query: str,
+    compact_query: str,
+    tokens: [str],
+) -> i64 {
+    let all_match = true
+    for i in 0..tokens.len() {
+        if !search_text.contains(tokens[i]) {
+            all_match = false
+            break
+        }
+    }
+    if !all_match {
+        if !(compact_query.len() >= 3 && search_text.contains(compact_query)) {
+            return 0
+        }
+    }
+
+    let norm_title = normalize_for_search(clean_title)
+    let compact_title = norm_title.replace(" ", "")
+    let norm_raw = normalize_for_search(raw_name)
+
+    let all_in_title = true
+    for i in 0..tokens.len() {
+        if !norm_title.contains(tokens[i]) {
+            all_in_title = false
+            break
+        }
+    }
+
+    let padded_title = " ${norm_title} "
+    let padded_query = " ${norm_query} "
+
+    let score: i64 = if norm_title == norm_query || compact_title == compact_query {
+        1000
+    } else if norm_title.starts_with(norm_query) || compact_title.starts_with(compact_query) {
+        700
+    } else if !norm_query.is_empty() && padded_title.contains(padded_query) {
+        520
+    } else if all_in_title {
+        380
+    } else if !compact_query.is_empty() && compact_title.contains(compact_query) {
+        280
+    } else if !norm_query.is_empty() && norm_raw.contains(norm_query) {
+        180
+    } else {
+        100
+    }
+    if is_directory { score += 15 }
+    score
+}

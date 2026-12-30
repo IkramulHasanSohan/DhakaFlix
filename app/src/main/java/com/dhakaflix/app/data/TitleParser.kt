@@ -106,6 +106,7 @@ object TitleParser {
      * that should be drilled into during catalog indexing instead of treated as single titles.
      */
     fun isCandidateBucketFolder(name: String, depth: Int, categoryHasYearFolders: Boolean): Boolean {
+        BloodBridge.isCandidateBucketFolder(name, depth, categoryHasYearFolders)?.let { return it }
         val trimmed = name.trim().trimEnd('/')
         if (trimmed.isEmpty() || depth >= 2) return false
         if (isNonMediaFolder(trimmed) || isSeasonFolder(trimmed)) return false
@@ -154,6 +155,7 @@ object TitleParser {
     }
 
     fun normalizeForSearch(text: String): String {
+        BloodBridge.normalizeForSearch(text)?.let { return it }
         return text.lowercase()
             .replace(Regex("""[^\p{L}\p{N}]+"""), " ")
             .replace(Regex("""\s+"""), " ")
@@ -198,6 +200,7 @@ object TitleParser {
     }
 
     fun parse(rawName: String): ParsedTitle {
+        BloodBridge.parseTitle(rawName)?.let { return it }
         val withoutExt = rawName.replace(Regex("""\.[a-zA-Z0-9]{2,4}$"""), "")
         val normalized = withoutExt.replace('.', ' ').replace('_', ' ').trim()
 

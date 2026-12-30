@@ -1,0 +1,235 @@
+namespace dhakaflix_core
+
+test "catalog has all 13 DhakaFlix libraries and 4 storage roots" {
+    let cats = catalog_categories()
+    assert cats.len() == 13
+    assert storage_roots().len() == 4
+    let tv = find_category_by_id("tv_web_series")
+    assert tv is .Some(c) && c.title == "TV & Web Series" && c.media_type == .Series
+    let by_url = find_category_by_url("http://172.16.50.14/DHAKA-FLIX-14/English Movies (1080p)/(2026)/Dune/")
+    assert by_url is .Some(c) && c.id == "english_1080p"
+}
+
+test "title parser cleans movies, series, and dangling parentheses" {
+    let p1 = parse_title("King (2026) 1080p")
+    assert p1.clean_title == "King"
+    assert p1.year == .Some(2026)
+    assert p1.quality == .Some("1080P")
+
+    let p2 = parse_title("Hotel Del Luna (TV Series 2019-2019) 720p")
+    assert p2.clean_title == "Hotel Del Luna"
+    assert p2.year == .Some(2019)
+    assert p2.quality == .Some("720P")
+
+    let p3 = parse_title("Study Group (TV Series 2025) 720p")
+    assert p3.clean_title == "Study Group"
+    assert p3.year == .Some(2025)
+
+    let p4 = parse_title("Breaking.Bad.S01E05.1080p.BluRay.mkv")
+    assert p4.clean_title == "Breaking Bad S01E05"
+    assert p4.season == .Some(1)
+    assert p4.episode == .Some(5)
+    assert p4.quality == .Some("1080P")
+
+    let p5 = parse_title("Tu Hai Meri Kiran (2026) 720p")
+    assert p5.clean_title == "Tu Hai Meri Kiran"
+}
+
+test "bucket classifiers detect DhakaFlix A-Z, year, season, and non-media folders accurately" {
+    // Alphabet ranges including Unicode em-dash and hearts/diamonds
+    assert is_alpha_range_bucket_folder("TV Series ♦ M — R")
+    assert is_alpha_range_bucket_folder("TV Series ♦ S — Z")
+    assert is_alpha_range_bucket_folder("TV Series ♥ A — L")
+    assert is_alpha_range_bucket_folder("TV Series ♥ 0 — 9")
+    assert is_alpha_range_bucket_folder("A-F")
+    assert is_alpha_range_bucket_folder("(A)")
+
+    // Real titles that must NOT be misclassified as alphabet buckets
+    assert !is_alpha_range_bucket_folder("X-Men (2000)")
+    assert !is_alpha_range_bucket_folder("Spider-Man (2002)")
+    assert !is_alpha_range_bucket_folder("WALL-E (2008)")
+    assert !is_alpha_range_bucket_folder("K-9 (1989)")
+    assert !is_alpha_range_bucket_folder("Breaking Bad")
+
+    // Year buckets vs year-titled movies
+    assert is_year_bucket_folder("(2026)")
+    assert is_year_bucket_folder("2025")
+    assert is_year_bucket_folder("(2000) & Before")
+    assert is_year_bucket_folder("Before 2000")
+    assert is_year_bucket_folder("1990-1999")
+    assert !is_year_bucket_folder("2012 (2009)")
+    assert !is_year_bucket_folder("1917 (2019) 1080p")
+
+    // Season and non-media filters
+    assert is_season_folder("Season 01")
+    assert is_season_folder("S02")
+    assert is_non_media_folder("PC Games")
+    assert is_non_media_folder("Subtitles")
+    assert !is_non_media_folder("Breaking Bad")
+}
+
+test "h5ai JSON and HTML fallback parsers handle encoding and filter Parent Directory" {
+    let json_body = r#"{
+        "items": [
+            {"href": "/DHAKA-FLIX-14/English Movies (1080p)/", "time": 1000},
+            {"href": "/DHAKA-FLIX-14/English Movies (1080p)/(2026)/", "time": 2000},
+            {"href": "/DHAKA-FLIX-14/English Movies (1080p)/(2026)/Nested/", "time": 3000},
+            {"href": "/_h5ai/public/", "time": 1000}
+        ]
+    }"#
+    let entries = parse_h5ai_json(json_body, "http://172.16.50.14", "/DHAKA-FLIX-14/English%20Movies%20%281080p%29/")
+    assert entries.len() == 1
+    assert entries[0].name == "(2026)"
+    assert entries[0].is_directory
+    assert entries[0].modified_millis == 2000
+
+    let html_body = """
+        <div id="fallback"><table>
+            <tr><td class="fb-n"><a href="/DHAKA-FLIX-14/">Parent Directory</a></td><td class="fb-d">2026-01-01 00:00</td></tr>
+            <tr><td class="fb-n"><a href="/DHAKA-FLIX-14/Hindi%20Movies/(2026)/"> (2026) </a></td><td class="fb-d">2026-12-20 14:30</td></tr>
+            <tr><td class="fb-n"><a href="http://browsehappy.com/">Upgrade</a></td><td class="fb-d">-</td></tr>
+        </table></div>
+    """
+    let html_entries = parse_h5ai_html(html_body, "http://172.16.50.14", "http://172.16.50.14/DHAKA-FLIX-14/Hindi%20Movies/", "/DHAKA-FLIX-14/Hindi%20Movies/")
+    assert html_entries.len() == 1
+    assert html_entries[0].name == "(2026)"
+    assert html_entries[0].modified_millis > 0
+}
+
+test "TV & Web Series Home preview aggregates latest 16 series across all alphabetical subfolders" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/DHAKA-FLIX-12/TV-WEB-Series/",
+            200,
+            r#"{"items":[
+                {"href":"/DHAKA-FLIX-12/TV-WEB-Series/TV%20Series%20%E2%99%A5%20A%20%E2%80%94%20L/","time":1000},
+                {"href":"/DHAKA-FLIX-12/TV-WEB-Series/TV%20Series%20%E2%99%A6%20M%20%E2%80%94%20R/","time":2000},
+                {"href":"/DHAKA-FLIX-12/TV-WEB-Series/TV%20Series%20%E2%99%A6%20S%20%E2%80%94%20Z/","time":3000}
+            ]}"#,
+        )
+        http.ClientStubCtrl.on_post(
+            "/DHAKA-FLIX-12/TV-WEB-Series/TV%20Series%20%E2%99%A5%20A%20%E2%80%94%20L/",
+            200,
+            r#"{"items":[
+                {"href":"/DHAKA-FLIX-12/TV-WEB-Series/TV%20Series%20%E2%99%A5%20A%20%E2%80%94%20L/Andor%20(2022)/","time":5000},
+                {"href":"/DHAKA-FLIX-12/TV-WEB-Series/TV%20Series%20%E2%99%A5%20A%20%E2%80%94%20L/Arcane%20(2021)/","time":9000}
+            ]}"#,
+        )
+        http.ClientStubCtrl.on_post(
+            "/DHAKA-FLIX-12/TV-WEB-Series/TV%20Series%20%E2%99%A6%20M%20%E2%80%94%20R/",
+            200,
+            r#"{"items":[
+                {"href":"/DHAKA-FLIX-12/TV-WEB-Series/TV%20Series%20%E2%99%A6%20M%20%E2%80%94%20R/Money%20Heist%20(2017)/","time":7000}
+            ]}"#,
+        )
+        http.ClientStubCtrl.on_post(
+            "/DHAKA-FLIX-12/TV-WEB-Series/TV%20Series%20%E2%99%A6%20S%20%E2%80%94%20Z/",
+            200,
+            r#"{"items":[
+                {"href":"/DHAKA-FLIX-12/TV-WEB-Series/TV%20Series%20%E2%99%A6%20S%20%E2%80%94%20Z/Severance%20(2022)/","time":12000}
+            ]}"#,
+        )
+
+        let .Some(tv_cat) = find_category_by_id("tv_web_series") else { assert false; return }
+        let items = load_category_preview(tv_cat, 16)
+        assert items.len() == 4
+        // Sorted by modified_millis DESC across all 3 subfolders combined!
+        assert items[0].title == "Severance"
+        assert items[1].title == "Arcane"
+        assert items[2].title == "Money Heist"
+        assert items[3].title == "Andor"
+    }
+}
+
+test "resolve_playable_files resolves multi-season episodes and subtitles" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/DHAKA-FLIX-12/TV-WEB-Series/Show/",
+            200,
+            r#"{"items":[
+                {"href":"/DHAKA-FLIX-12/TV-WEB-Series/Show/Season%2001/","time":1000},
+                {"href":"/DHAKA-FLIX-12/TV-WEB-Series/Show/Season%2002/","time":2000}
+            ]}"#,
+        )
+        http.ClientStubCtrl.on_post(
+            "/DHAKA-FLIX-12/TV-WEB-Series/Show/Season%2001/",
+            200,
+            r#"{"items":[
+                {"href":"/DHAKA-FLIX-12/TV-WEB-Series/Show/Season%2001/S01E01.mkv","time":1000,"size":500},
+                {"href":"/DHAKA-FLIX-12/TV-WEB-Series/Show/Season%2001/S01E01.srt","time":1000,"size":10}
+            ]}"#,
+        )
+        http.ClientStubCtrl.on_post(
+            "/DHAKA-FLIX-12/TV-WEB-Series/Show/Season%2002/",
+            200,
+            r#"{"items":[
+                {"href":"/DHAKA-FLIX-12/TV-WEB-Series/Show/Season%2002/S02E01.mkv","time":2000,"size":600}
+            ]}"#,
+        )
+        let files = resolve_playable_files("http://172.16.50.12/DHAKA-FLIX-12/TV-WEB-Series/Show/", true)
+        assert files.len() == 2
+        assert files[0].name == "Season 01 / S01E01.mkv"
+        assert files[0].subtitle_urls.len() == 1
+        assert files[1].name == "Season 02 / S02E01.mkv"
+    }
+}
+
+test "bsqlite catalog, watch history, settings, and ranked hybrid search work end-to-end" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("dhakaflix_db_")?
+    defer { let _ = try std.r#test.TempDir.close(move dir) }
+    let db_path = std.path.join(dir.path(), "dhakaflix.db")
+    init_database(db_path)?
+
+    db_set_setting(db_path, "tmdb_api_key", "abc123")?
+    assert db_get_setting(db_path, "tmdb_api_key")? == "abc123"
+
+    db_save_watch_history(db_path, WatchHistoryEntry {
+        stream_url: "http://172.16.50.14/movie.mkv",
+        title: "Spider-Man",
+        position_ms: 42000,
+        duration_ms: 120000,
+        updated_at: 9999,
+    })?
+    let hist = db_get_watch_history(db_path, 10)?
+    assert hist.len() == 1
+    assert hist[0].title == "Spider-Man"
+
+    let records: Vec<CatalogRecord> = [
+        entry_to_catalog_record(
+            RemoteEntry { name: "Spider-Man No Way Home (2021) 1080p", full_url: "http://172.16.50.14/DHAKA-FLIX-14/English%20Movies%20%281080p%29/%282021%29/Spider-Man/", path: "/x/", is_directory: true, modified_millis: 5000 },
+            "english_1080p",
+            "English Movies (1080p)",
+            .Movie,
+            "English Movies (1080p) › (2021)",
+            10000,
+        ),
+        entry_to_catalog_record(
+            RemoteEntry { name: "The Dark Knight (2008) 1080p", full_url: "http://172.16.50.14/DHAKA-FLIX-14/IMDb%20Top-250%20Movies/Dark%20Knight/", path: "/y/", is_directory: true, modified_millis: 4000 },
+            "imdb_top_250",
+            "IMDb Top 250",
+            .Movie,
+            "IMDb Top 250",
+            10000,
+        ),
+    ]
+    db_upsert_catalog(db_path, records.view_of())?
+    assert db_catalog_count(db_path)? == 2
+
+    provide { http.Client.Stub(.empty()) } {
+        // Compact no-space query "spiderman" matches "Spider-Man No Way Home"!
+        let r1 = search_catalog_hybrid(db_path, "spiderman", .None, false, 20, 10000)
+        assert r1.len() == 1
+        assert r1[0].title == "Spider-Man No Way Home"
+
+        // Multi-token title + year query "dark knight 2008"!
+        let r2 = search_catalog_hybrid(db_path, "dark knight 2008", .None, false, 20, 10000)
+        assert r2.len() == 1
+        assert r2[0].title == "The Dark Knight"
+
+        // Category filter works
+        let r3 = search_catalog_hybrid(db_path, "dark knight", .Some("english_1080p"), false, 20, 10000)
+        assert r3.is_empty()
+    }
+    }
+}

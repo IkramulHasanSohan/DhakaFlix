@@ -1,0 +1,714 @@
+namespace dhakaflix_core
+
+const MAX_CRAWL_DEPTH: u64 = 2
+
+pub fn metadata_cache_key(item: MediaItem) -> str {
+    let mt = media_type_to_str(item.media_type)
+    let lower = std.text.ascii_lower_str(item.title)
+    let y = item.year ?? 0
+    "${mt}:${lower}:${y}"
+}
+
+pub fn entry_to_catalog_record(
+    entry: RemoteEntry,
+    category_id: str,
+    category_title: str,
+    media_type: MediaType,
+    parent_path: str,
+    indexed_at: i64,
+) -> CatalogRecord {
+    let parsed = parse_title(entry.name)
+    let search_text = build_search_text(
+        parsed.clean_title,
+        entry.name,
+        parsed.year,
+        parsed.quality.clone(),
+        category_title,
+        parent_path,
+    )
+    CatalogRecord {
+        url: entry.full_url.clone(),
+        raw_name: entry.name.clone(),
+        clean_title: parsed.clean_title,
+        search_text,
+        year: parsed.year,
+        quality: parsed.quality,
+        category_id: category_id.clone(),
+        category_title: category_title.clone(),
+        media_type: media_type_to_str(media_type),
+        parent_path: parent_path.clone(),
+        is_directory: entry.is_directory,
+        modified_millis: entry.modified_millis,
+        indexed_at,
+    }
+}
+
+pub fn catalog_record_to_media_item(rec: CatalogRecord) -> MediaItem {
+    MediaItem {
+        id: rec.url.clone(),
+        raw_name: rec.raw_name.clone(),
+        title: rec.clean_title.clone(),
+        year: rec.year,
+        quality: rec.quality.clone(),
+        category_id: rec.category_id.clone(),
+        media_type: media_type_from_str(rec.media_type),
+        url: rec.url.clone(),
+        is_directory: rec.is_directory,
+        modified_millis: rec.modified_millis,
+        poster_url: .None,
+        backdrop_url: .None,
+        overview: .None,
+        rating: .None,
+        category_title: rec.category_title.clone(),
+        parent_path: rec.parent_path.clone(),
+    }
+}
+
+fn entry_to_media_item(
+    entry: RemoteEntry,
+    category_id: str,
+    category_title: str,
+    media_type: MediaType,
+) -> MediaItem {
+    let parsed = parse_title(entry.name)
+    MediaItem {
+        id: entry.full_url.clone(),
+        raw_name: entry.name.clone(),
+        title: parsed.clean_title,
+        year: parsed.year,
+        quality: parsed.quality,
+        category_id: category_id.clone(),
+        media_type,
+        url: entry.full_url.clone(),
+        is_directory: entry.is_directory,
+        modified_millis: entry.modified_millis,
+        poster_url: .None,
+        backdrop_url: .None,
+        overview: .None,
+        rating: .None,
+        category_title: category_title.clone(),
+        parent_path: build_parent_breadcrumb(entry.full_url, category_title),
+    }
+}
+
+fn cmp_i64_desc(a: i64, b: i64) -> Ordering {
+    if a > b { .Less } else if a < b { .Greater } else { .Equal }
+}
+
+fn cmp_str_asc(a: str, b: str) -> Ordering {
+    let la = std.text.ascii_lower_str(a)
+    let lb = std.text.ascii_lower_str(b)
+    let min_len = if la.len() < lb.len() { la.len() } else { lb.len() }
+    for i in 0..min_len {
+        let ca = la.byte(i)
+        let cb = lb.byte(i)
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if la.len() < lb.len() { .Less } else if la.len() > lb.len() { .Greater } else { .Equal }
+}
+
+fn dedup_entries(entries: [RemoteEntry]) -> Vec<RemoteEntry> {
+    let seen = Set.new<str>()
+    let out: Vec<RemoteEntry> = []
+    for i in 0..entries.len() {
+        let key = normalize_url_for_comparison(entries[i].full_url)
+        if seen.insert(move key) {
+            out.push(entries[i].clone())
+        }
+    }
+    move out
+}
+
+fn is_single_title_folder(children: [RemoteEntry]) -> bool {
+    if children.is_empty() { return false }
+    let child_videos: u64 = 0
+    let child_dirs: u64 = 0
+    let season_dirs: u64 = 0
+    for i in 0..children.len() {
+        if !children[i].is_directory {
+            if is_video_file(children[i].name) { child_videos += 1 }
+        } else if !is_non_media_folder(children[i].name) {
+            child_dirs += 1
+            if is_season_folder(children[i].name) { season_dirs += 1 }
+        }
+    }
+    (child_videos > 0 && child_dirs == 0) || (season_dirs > 0 && season_dirs * 2 >= child_dirs)
+}
+
+fn expand_preview_bucket(
+    bucket: RemoteEntry,
+    category: CategoryConfig,
+    depth: u64,
+) -> Vec<RemoteEntry> needs { http.Client } {
+    let children = list_directory(bucket.full_url)
+    if children.is_empty() { return [] }
+    if is_single_title_folder(children.view_of()) {
+        return [bucket.clone()]
+    }
+
+    let valid: Vec<RemoteEntry> = []
+    for i in 0..children.len() {
+        let c = children[i]
+        if c.is_directory {
+            if !is_non_media_folder(c.name) && !is_season_folder(c.name) {
+                valid.push(c.clone())
+            }
+        } else if is_video_file(c.name) {
+            valid.push(c.clone())
+        }
+    }
+
+    if depth >= MAX_CRAWL_DEPTH {
+        return move valid
+    }
+
+    let out: Vec<RemoteEntry> = []
+    for i in 0..valid.len() {
+        let c = valid[i]
+        if c.is_directory && is_candidate_bucket_folder(c.name, depth, category.has_year_folders) {
+            let sub = expand_preview_bucket(c.clone(), category, depth + 1)
+            for j in 0..sub.len() { out.push(sub[j].clone()) }
+        } else {
+            out.push(c.clone())
+        }
+    }
+    move out
+}
+
+fn collect_preview_from_buckets_or_direct(
+    top_entries: [RemoteEntry],
+    category: CategoryConfig,
+    limit: u64,
+) -> Vec<RemoteEntry> needs { http.Client } {
+    let buckets: Vec<RemoteEntry> = []
+    let direct: Vec<RemoteEntry> = []
+
+    for i in 0..top_entries.len() {
+        let e = top_entries[i]
+        if e.is_directory && is_candidate_bucket_folder(e.name, 0, category.has_year_folders) {
+            buckets.push(e.clone())
+        } else {
+            direct.push(e.clone())
+        }
+    }
+
+    let combined: Vec<RemoteEntry> = []
+    for i in 0..direct.len() { combined.push(direct[i].clone()) }
+
+    for i in 0..buckets.len() {
+        let sub = expand_preview_bucket(buckets[i].clone(), category, 1)
+        for j in 0..sub.len() { combined.push(sub[j].clone()) }
+    }
+
+    let deduped = dedup_entries(combined.view_of())
+    deduped.sort_by { a, b => cmp_i64_desc(a.modified_millis, b.modified_millis) }
+    if deduped.len() > limit {
+        deduped.slice(0, limit)
+    } else {
+        move deduped
+    }
+}
+
+/// Loads the latest `limit` items for a Home category row.
+/// - Year-bucketed categories drill into the newest 2 year folders and sort newest first.
+/// - Alphabet/sub-category bucketed categories (e.g. TV & Web Series with A-L, M-R, S-Z)
+///   expand ALL subfolders, combine all series across them, and return the latest `limit`.
+pub fn load_category_preview(
+    category: CategoryConfig,
+    limit: u64,
+) -> Vec<MediaItem> needs { http.Client } {
+    let all_top = list_directory(category.url)
+    let top_entries: Vec<RemoteEntry> = []
+    for i in 0..all_top.len() {
+        let e = all_top[i]
+        if e.is_directory {
+            if !is_non_media_folder(e.name) && !is_season_folder(e.name) {
+                top_entries.push(e.clone())
+            }
+        } else if is_video_file(e.name) {
+            top_entries.push(e.clone())
+        }
+    }
+    if top_entries.is_empty() { return [] }
+
+    let raw_items: Vec<RemoteEntry> = if category.has_year_folders {
+        let year_folders: Vec<RemoteEntry> = []
+        for i in 0..top_entries.len() {
+            let e = top_entries[i]
+            if e.is_directory && extract_year_bucket(e.name).is_some() {
+                year_folders.push(e.clone())
+            }
+        }
+        year_folders.sort_by { a, b =>
+            let ya = extract_year_bucket(a.name) ?? 0
+            let yb = extract_year_bucket(b.name) ?? 0
+            cmp_i64_desc(ya, yb)
+        }
+        if !year_folders.is_empty() {
+            let collected: Vec<RemoteEntry> = []
+            let max_years: u64 = if year_folders.len() < 2 { year_folders.len() } else { 2 }
+            for y_i in 0..max_years {
+                let kids = list_directory(year_folders[y_i].full_url)
+                for k in 0..kids.len() {
+                    let c = kids[k]
+                    if c.is_directory {
+                        if !is_non_media_folder(c.name) { collected.push(c.clone()) }
+                    } else if is_video_file(c.name) {
+                        collected.push(c.clone())
+                    }
+                }
+                if collected.len() >= limit { break }
+            }
+            let deduped = dedup_entries(collected.view_of())
+            deduped.sort_by { a, b => cmp_i64_desc(a.modified_millis, b.modified_millis) }
+            if deduped.len() > limit { deduped.slice(0, limit) } else { move deduped }
+        } else {
+            collect_preview_from_buckets_or_direct(top_entries.view_of(), category, limit)
+        }
+    } else {
+        collect_preview_from_buckets_or_direct(top_entries.view_of(), category, limit)
+    }
+
+    let out: Vec<MediaItem> = []
+    for i in 0..raw_items.len() {
+        out.push(entry_to_media_item(raw_items[i].clone(), category.id, category.title, category.media_type))
+    }
+    move out
+}
+
+/// Resolves playable video files and auto-detected .srt/.vtt subtitles inside a folder,
+/// handling direct files, multi-season subfolders (up to 12), and nested quality folders.
+pub fn resolve_playable_files(url: str, is_directory: bool) -> Vec<PlayableFile> needs { http.Client } {
+    if !is_directory {
+        return [PlayableFile { name: decode_name(url), url: url.clone(), size_bytes: 0, subtitle_urls: [] }]
+    }
+    let entries = list_directory(url)
+    let subs: Vec<str> = []
+    let videos: Vec<RemoteEntry> = []
+    let sub_dirs: Vec<RemoteEntry> = []
+
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.is_directory {
+            if !is_non_media_folder(e.name) { sub_dirs.push(e.clone()) }
+        } else if is_subtitle_file(e.name) {
+            subs.push(e.full_url.clone())
+        } else if is_video_file(e.name) {
+            videos.push(e.clone())
+        }
+    }
+
+    if !videos.is_empty() {
+        videos.sort_by { a, b => cmp_str_asc(a.name, b.name) }
+        let out: Vec<PlayableFile> = []
+        for i in 0..videos.len() {
+            out.push(PlayableFile {
+                name: videos[i].name.clone(),
+                url: videos[i].full_url.clone(),
+                size_bytes: videos[i].size_bytes,
+                subtitle_urls: subs.clone(),
+            })
+        }
+        return move out
+    }
+
+    if sub_dirs.is_empty() { return [] }
+    sub_dirs.sort_by { a, b => cmp_str_asc(a.name, b.name) }
+
+    let has_season = false
+    for i in 0..sub_dirs.len() {
+        if is_season_folder(sub_dirs[i].name) {
+            has_season = true
+            break
+        }
+    }
+    let cap: u64 = if has_season { 12 } else { 3 }
+    let inspect_n = if sub_dirs.len() < cap { sub_dirs.len() } else { cap }
+
+    let out: Vec<PlayableFile> = []
+    for i in 0..inspect_n {
+        let sd = sub_dirs[i]
+        let sub_entries = list_directory(sd.full_url)
+        let sub_subs: Vec<str> = []
+        let sub_videos: Vec<RemoteEntry> = []
+        let nested_dir: Option<RemoteEntry> = .None
+
+        for j in 0..sub_entries.len() {
+            let se = sub_entries[j]
+            if se.is_directory {
+                if nested_dir.is_none() && !is_non_media_folder(se.name) {
+                    nested_dir = .Some(se.clone())
+                }
+            } else if is_subtitle_file(se.name) {
+                sub_subs.push(se.full_url.clone())
+            } else if is_video_file(se.name) {
+                sub_videos.push(se.clone())
+            }
+        }
+
+        if !sub_videos.is_empty() {
+            sub_videos.sort_by { a, b => cmp_str_asc(a.name, b.name) }
+            for j in 0..sub_videos.len() {
+                out.push(PlayableFile {
+                    name: "${sd.name} / ${sub_videos[j].name}",
+                    url: sub_videos[j].full_url.clone(),
+                    size_bytes: sub_videos[j].size_bytes,
+                    subtitle_urls: sub_subs.clone(),
+                })
+            }
+        } else if nested_dir is .Some(nd) {
+            let nested_entries = list_directory(nd.full_url)
+            let nested_subs: Vec<str> = []
+            let nested_videos: Vec<RemoteEntry> = []
+            for j in 0..nested_entries.len() {
+                let ne = nested_entries[j]
+                if !ne.is_directory {
+                    if is_subtitle_file(ne.name) { nested_subs.push(ne.full_url.clone()) }
+                    else if is_video_file(ne.name) { nested_videos.push(ne.clone()) }
+                }
+            }
+            nested_videos.sort_by { a, b => cmp_str_asc(a.name, b.name) }
+            let eff_subs = if nested_subs.is_empty() { sub_subs.clone() } else { nested_subs.clone() }
+            for j in 0..nested_videos.len() {
+                out.push(PlayableFile {
+                    name: "${sd.name} / ${nd.name} / ${nested_videos[j].name}",
+                    url: nested_videos[j].full_url.clone(),
+                    size_bytes: nested_videos[j].size_bytes,
+                    subtitle_urls: eff_subs.clone(),
+                })
+            }
+        }
+    }
+    move out
+}
+
+fn crawl_entries_recursive(
+    entries: [RemoteEntry],
+    category_id: str,
+    category_title: str,
+    media_type: MediaType,
+    has_year_folders: bool,
+    breadcrumb: str,
+    depth: u64,
+    mut visited: Set<str>,
+    crawl_ts: i64,
+    mut out_records: Vec<CatalogRecord>,
+) needs { http.Client } {
+    let buckets: Vec<RemoteEntry> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.is_directory {
+            if is_non_media_folder(e.name) || is_season_folder(e.name) { continue }
+            if is_candidate_bucket_folder(e.name, depth, has_year_folders) {
+                buckets.push(e.clone())
+            } else {
+                out_records.push(entry_to_catalog_record(e.clone(), category_id, category_title, media_type, breadcrumb, crawl_ts))
+            }
+        } else if is_video_file(e.name) {
+            out_records.push(entry_to_catalog_record(e.clone(), category_id, category_title, media_type, breadcrumb, crawl_ts))
+        }
+    }
+
+    if buckets.is_empty() || depth >= MAX_CRAWL_DEPTH { return }
+
+    for i in 0..buckets.len() {
+        let b = buckets[i]
+        let b_norm = normalize_url_for_comparison(b.full_url)
+        if !visited.insert(move b_norm) { continue }
+
+        let kids = list_directory(b.full_url)
+        if kids.is_empty() { continue }
+
+        if is_single_title_folder(kids.view_of()) {
+            out_records.push(entry_to_catalog_record(b.clone(), category_id, category_title, media_type, breadcrumb, crawl_ts))
+        } else {
+            let next_crumb = "${breadcrumb} › ${b.name}"
+            crawl_entries_recursive(
+                kids.view_of(),
+                category_id,
+                category_title,
+                media_type,
+                has_year_folders,
+                next_crumb,
+                depth + 1,
+                mut visited,
+                crawl_ts,
+                mut out_records,
+            )
+        }
+    }
+}
+
+/// Crawls all 13 DhakaFlix libraries plus extra media roots on the 4 storage nodes,
+/// saving every discovered title into SQLite (`bsqlite`).
+pub fn crawl_full_catalog(db_path: str, now_ms: i64) -> IndexSummary needs { http.Client, std.sys.Fs } {
+    try { init_database(db_path)? } catch { _ => {} }
+    let visited = Set.new<str>()
+    let discovered: u64 = 0
+    let scanned: u64 = 0
+
+    let cats = catalog_categories()
+    for i in 0..cats.len() {
+        let cat = cats[i]
+        let cat_norm = normalize_url_for_comparison(cat.url)
+        if visited.insert(move cat_norm) {
+            let entries = list_directory(cat.url)
+            let batch: Vec<CatalogRecord> = []
+            crawl_entries_recursive(
+                entries.view_of(),
+                cat.id,
+                cat.title,
+                cat.media_type,
+                cat.has_year_folders,
+                cat.title,
+                0,
+                mut visited,
+                now_ms,
+                mut batch,
+            )
+            if !batch.is_empty() {
+                discovered += batch.len()
+                try { db_upsert_catalog(db_path, batch.view_of())? } catch { _ => {} }
+            }
+        }
+        scanned += 1
+    }
+
+    // Discover extra top-level media folders on the 4 storage roots
+    let roots = storage_roots()
+    for r in 0..roots.len() {
+        let root_entries = list_directory(roots[r])
+        for j in 0..root_entries.len() {
+            let e = root_entries[j]
+            if !e.is_directory || is_non_media_folder(e.name) { continue }
+            let e_norm = normalize_url_for_comparison(e.full_url)
+            if !visited.insert(move e_norm) { continue }
+
+            let inferred = infer_media_type(e.name)
+            let slug = normalize_for_search(e.name).replace(" ", "_")
+            let extra_id = "extra_${slug}"
+            let kids = list_directory(e.full_url)
+            let batch: Vec<CatalogRecord> = []
+            crawl_entries_recursive(
+                kids.view_of(),
+                extra_id,
+                e.name,
+                inferred,
+                inferred == .Movie,
+                e.name,
+                0,
+                mut visited,
+                now_ms,
+                mut batch,
+            )
+            if !batch.is_empty() {
+                discovered += batch.len()
+                try { db_upsert_catalog(db_path, batch.view_of())? } catch { _ => {} }
+            }
+        }
+        scanned += 1
+    }
+
+    if discovered > 0 {
+        try { db_delete_stale_catalog(db_path, now_ms)? } catch { _ => {} }
+    }
+
+    let total = try { db_catalog_count(db_path)? } catch { _ => discovered }
+    let err: Option<str> = if discovered == 0 && total == 0 {
+        .Some("Could not reach DhakaFlix (172.16.50.x). Connect to ISP Wi-Fi and tap Re-index.")
+    } else if discovered == 0 {
+        .Some("Server unreachable — showing cached catalog (${total} titles).")
+    } else {
+        .None
+    }
+
+    IndexSummary {
+        total_indexed: total,
+        discovered,
+        categories_scanned: scanned,
+        error: err,
+    }
+}
+
+struct ScoredItem {
+    item: MediaItem
+    score: i64
+}
+
+pub fn hydrate_item_from_cache(db_path: str, item: MediaItem) -> MediaItem needs { std.sys.Fs } {
+    let key = metadata_cache_key(item)
+    let cached: Option<MetadataCacheEntry> = try { db_get_metadata(db_path, key)? } catch { _ => Option.None }
+    if cached is .Some(m) {
+        let copy = item.clone()
+        return MediaItem {
+            poster_url: m.poster_url,
+            backdrop_url: m.backdrop_url,
+            overview: m.overview,
+            rating: m.rating,
+            ..copy
+        }
+    }
+    item.clone()
+}
+
+pub fn enrich_item_with_tmdb(
+    db_path: str,
+    api_key: str,
+    item: MediaItem,
+    now_ms: i64,
+) -> MediaItem needs { http.Client, std.sys.Fs } {
+    let key = metadata_cache_key(item)
+    let cached: Option<MetadataCacheEntry> = try { db_get_metadata(db_path, key)? } catch { _ => Option.None }
+    if cached is .Some(m) {
+        let copy = item.clone()
+        return MediaItem {
+            poster_url: m.poster_url,
+            backdrop_url: m.backdrop_url,
+            overview: m.overview,
+            rating: m.rating,
+            ..copy
+        }
+    }
+    if api_key.trim().is_empty() { return item.clone() }
+
+    let .Some(tmdb) = search_tmdb_metadata(api_key, item.title, item.year, item.media_type) else {
+        return item.clone()
+    }
+    let entry = MetadataCacheEntry {
+        cache_key: key,
+        poster_url: tmdb_poster_url(tmdb.poster_path),
+        backdrop_url: tmdb_backdrop_url(tmdb.backdrop_path),
+        overview: tmdb.overview,
+        rating: tmdb.vote_average,
+        cached_at: now_ms,
+    }
+    try { db_put_metadata(db_path, entry.clone())? } catch { _ => {} }
+    let copy = item.clone()
+    MediaItem {
+        poster_url: entry.poster_url,
+        backdrop_url: entry.backdrop_url,
+        overview: entry.overview,
+        rating: entry.rating,
+        ..copy
+    }
+}
+
+/// Multi-token, punctuation-insensitive, relevance-ranked search across the local
+/// SQLite catalog index, optionally merged with live h5ai server-side search hits.
+pub fn search_catalog_hybrid(
+    db_path: str,
+    query: str,
+    category_id: Option<str>,
+    include_live_server: bool,
+    limit: u64,
+    now_ms: i64,
+) -> Vec<MediaItem> needs { http.Client, std.sys.Fs } {
+    let norm_query = normalize_for_search(query)
+    if norm_query.is_empty() {
+        let recent = try { db_recent_catalog(db_path, category_id.clone(), 40)? } catch { _ => [] }
+        let out: Vec<MediaItem> = []
+        for i in 0..recent.len() {
+            out.push(hydrate_item_from_cache(db_path, catalog_record_to_media_item(recent[i].clone())))
+        }
+        return move out
+    }
+
+    let raw_tokens = norm_query.split(" ")
+    let tokens: Vec<str> = []
+    let primary_token = ""
+    for i in 0..raw_tokens.len() {
+        if !raw_tokens[i].is_empty() {
+            if raw_tokens[i].len() > primary_token.len() {
+                primary_token = raw_tokens[i].clone()
+            }
+            tokens.push(raw_tokens[i].clone())
+        }
+    }
+    if tokens.is_empty() { return [] }
+    let compact_query = norm_query.replace(" ", "")
+
+    let candidates = try {
+        db_search_candidates(db_path, primary_token, category_id.clone(), 800)?
+    } catch { _ => [] }
+
+    // Optionally supplement with live h5ai server-side search and persist new hits
+    let seen_urls = Set.new<str>()
+    let combined: Vec<CatalogRecord> = []
+    for i in 0..candidates.len() {
+        let k = normalize_url_for_comparison(candidates[i].url)
+        if seen_urls.insert(move k) {
+            combined.push(candidates[i].clone())
+        }
+    }
+
+    if include_live_server && norm_query.len() >= 3 {
+        let roots: Vec<str> = if category_id is .Some(cid) {
+            if find_category_by_id(cid) is .Some(cat) { [cat.url] } else { storage_roots() }
+        } else {
+            storage_roots()
+        }
+        let live_records: Vec<CatalogRecord> = []
+        for r in 0..roots.len() {
+            let hits = search_server(roots[r], query.trim())
+            for h in 0..hits.len() {
+                let entry = hits[h]
+                let matched_cat = find_category_by_url(entry.full_url)
+                if category_id is .Some(cid) {
+                    let ok = if matched_cat is .Some(mc) { mc.id == cid } else { false }
+                    if !ok { continue }
+                }
+                let cat_id = if matched_cat is .Some(mc) { mc.id.clone() } else { "server" }
+                let cat_title = if matched_cat is .Some(mc) { mc.title.clone() } else { build_parent_breadcrumb(entry.full_url, "DhakaFlix") }
+                let media_type = if matched_cat is .Some(mc) { mc.media_type } else { infer_media_type(cat_title) }
+                let parent_path = build_parent_breadcrumb(entry.full_url, cat_title)
+                let rec = entry_to_catalog_record(entry.clone(), cat_id, cat_title, media_type, parent_path, now_ms)
+                let k = normalize_url_for_comparison(rec.url)
+                if seen_urls.insert(move k) {
+                    live_records.push(rec.clone())
+                    combined.push(move rec)
+                }
+            }
+        }
+        if !live_records.is_empty() {
+            try { db_upsert_catalog(db_path, live_records.view_of())? } catch { _ => {} }
+        }
+    }
+
+    let scored: Vec<ScoredItem> = []
+    for i in 0..combined.len() {
+        let rec = combined[i]
+        let s = score_match(
+            rec.clean_title,
+            rec.raw_name,
+            rec.search_text,
+            rec.is_directory,
+            norm_query,
+            compact_query,
+            tokens.view_of(),
+        )
+        if s > 0 {
+            scored.push(ScoredItem {
+                item: catalog_record_to_media_item(rec.clone()),
+                score: s,
+            })
+        }
+    }
+
+    scored.sort_by { a, b =>
+        let c1 = cmp_i64_desc(a.score, b.score)
+        if c1 != .Equal { return c1 }
+        let ya = a.item.year ?? 0
+        let yb = b.item.year ?? 0
+        let c2 = cmp_i64_desc(ya, yb)
+        if c2 != .Equal { return c2 }
+        cmp_i64_desc(a.item.modified_millis, b.item.modified_millis)
+    }
+
+    let cap = if scored.len() < limit { scored.len() } else { limit }
+    let out: Vec<MediaItem> = []
+    for i in 0..cap {
+        out.push(hydrate_item_from_cache(db_path, scored[i].item.clone()))
+    }
+    move out
+}

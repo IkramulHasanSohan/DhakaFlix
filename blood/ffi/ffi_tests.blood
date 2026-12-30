@@ -1,0 +1,77 @@
+namespace dhakaflix_ffi
+
+fn zero_buf(n: u64) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        buf.push(0u8)
+        i += 1
+    }
+    move buf
+}
+
+test "FFI parse_title handles dangling parentheses and TV Series suffix" {
+    assert version_code() == 20000u32
+
+    let raw = std.bytes.of_str("Fallout (TV Series 2024– ) 1080p")
+    let small = zero_buf(8u64)
+    let needed = ffi_parse_title(raw[..], mut small[..])
+    assert needed > 8u64
+    let buf = zero_buf(needed)
+    let written = ffi_parse_title(raw[..], mut buf[..])
+    assert written == needed
+    let out = std.text.from_utf8_lossy(buf[0..written])
+
+    let parsed = std.json.decode<dhakaflix_core.ParsedTitle>(out)?
+    assert parsed.clean_title == "Fallout"
+    assert parsed.year == .Some(2024)
+    assert parsed.quality == .Some("1080P")
+}
+
+test "FFI is_bucket_folder recognizes TV Series A-Z folders with em-dashes and symbols" {
+    let alpha = std.bytes.of_str("TV Series ♥ A — L")
+    let digits = std.bytes.of_str("0 — 9")
+    let title = std.bytes.of_str("Severance (2022)")
+
+    assert ffi_is_bucket_folder(alpha[..], 0u64, 0u32) == 1u32
+    assert ffi_is_bucket_folder(digits[..], 0u64, 0u32) == 1u32
+    assert ffi_is_bucket_folder(title[..], 0u64, 0u32) == 0u32
+}
+
+test "FFI parse_h5ai_json, parse_h5ai_html, score_match, and catalog_json work end to end" {
+    let json_body = std.bytes.of_str("{\"items\":[{\"href\":\"/DHAKA-FLIX-12/TV-WEB-Series/Severance%20(2022)/\",\"time\":1740000000000}]}")
+    let origin = std.bytes.of_str("http://172.16.50.12")
+    let raw_path = std.bytes.of_str("/DHAKA-FLIX-12/TV-WEB-Series/")
+    let jbuf = zero_buf(2048u64)
+    let jn = ffi_parse_h5ai_json(json_body[..], origin[..], raw_path[..], mut jbuf[..])
+    let json_out = std.text.from_utf8_lossy(jbuf[0..jn])
+    let entries = std.json.decode<Vec<dhakaflix_core.RemoteEntry>>(json_out)?
+    assert entries.len() == 1u64
+    assert entries[0].name == "Severance (2022)"
+    assert entries[0].is_directory
+
+    let html_body = std.bytes.of_str("<div id=\"fallback\"><table><tr><td class=\"fb-n\"><a href=\"/DHAKA-FLIX-12/TV-WEB-Series/Fallout%20(2024)/\">Fallout (2024)</a></td><td class=\"fb-d\">2025-02-01 12:30</td></tr></table></div>")
+    let norm_url = std.bytes.of_str("http://172.16.50.12/DHAKA-FLIX-12/TV-WEB-Series/")
+    let hbuf = zero_buf(2048u64)
+    let hn = ffi_parse_h5ai_html(html_body[..], origin[..], norm_url[..], raw_path[..], mut hbuf[..])
+    let html_out = std.text.from_utf8_lossy(hbuf[0..hn])
+    let html_entries = std.json.decode<Vec<dhakaflix_core.RemoteEntry>>(html_out)?
+    assert html_entries.len() == 1u64
+    assert html_entries[0].name == "Fallout (2024)"
+
+    let req = ScoreRequest {
+        clean_title: "Spider-Man: No Way Home",
+        raw_name: "Spider-Man.No.Way.Home.2021.1080p",
+        search_text: "spider man no way home spidermannowayhome 2021 1080p",
+        is_directory: true,
+        query: "spiderman 2021",
+    }
+    let req_bytes = std.bytes.of_str(std.json.encode(req))
+    assert ffi_score_match(req_bytes[..]) >= 100
+
+    let cbuf = zero_buf(8192u64)
+    let cn = ffi_catalog_json(mut cbuf[..])
+    let cat_out = std.text.from_utf8_lossy(cbuf[0..cn])
+    let cats = std.json.decode<Vec<dhakaflix_core.CategoryConfig>>(cat_out)?
+    assert cats.len() == 13u64
+}

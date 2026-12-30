@@ -14,6 +14,13 @@ captures/
 *.pem
 local.properties
 
+# Blood build outputs & generated native Android libs
+blood/dist/
+blood/target/
+blood/.blood/
+app/src/main/jniLibs/
+release-assets/
+
 # IDE & OS files
 .idea/
 *.iml

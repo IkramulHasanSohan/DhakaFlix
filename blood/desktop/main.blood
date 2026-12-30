@@ -1,0 +1,1056 @@
+namespace dhakaflix_desktop
+
+@derive(Copy, Eq)
+pub enum Tab {
+    Home
+    Browse
+    Search
+    Settings
+}
+
+pub enum Msg {
+    SelectTab(Tab)
+    GoBack
+    RefreshHome
+    SelectItem(dhakaflix_core.MediaItem)
+    PlayFile { url: str, title: str, subtitle: Option<str>, poster: Option<str> }
+    BrowseRoot
+    BrowseOpen { title: str, url: str }
+    BrowseBack
+    SearchQueryChanged(str)
+    SearchSubmit
+    SearchToggleLive
+    SearchSelectCategory(Option<str>)
+    ReindexCatalog
+    TmdbKeyChanged(str)
+    SaveSettings
+    SelectPlayer(str)
+}
+
+pub struct CategoryRow {
+    pub config: dhakaflix_core.CategoryConfig
+    pub items: Vec<dhakaflix_core.MediaItem> = []
+    pub error: Option<str> = .None
+}
+
+pub struct BrowseLevel {
+    pub title: str
+    pub url: str
+}
+
+pub struct AppState {
+    pub db_path: str
+    pub active_tab: Tab = .Home
+    pub tab_back_stack: Vec<Tab> = []
+    pub selected_item: Option<dhakaflix_core.MediaItem> = .None
+    pub detail_files: Vec<dhakaflix_core.PlayableFile> = []
+    pub detail_note: str = ""
+    pub hero_item: Option<dhakaflix_core.MediaItem> = .None
+    pub home_rows: Vec<CategoryRow> = []
+    pub watch_history: Vec<dhakaflix_core.WatchHistoryEntry> = []
+    pub network_warning: Option<str> = .None
+    pub browse_stack: Vec<BrowseLevel> = []
+    pub browse_entries: Vec<dhakaflix_core.RemoteEntry> = []
+    pub search_query: str = ""
+    pub search_category_id: Option<str> = .None
+    pub search_live_server: bool = true
+    pub search_results: Vec<dhakaflix_core.MediaItem> = []
+    pub indexed_count: u64 = 0
+    pub index_status: str = "Ready"
+    pub tmdb_api_key: str = ""
+    pub preferred_player: str = "auto"
+    pub status_banner: str = ""
+}
+
+fn c_deep_black() -> ui.Color { ui.Color.from_rgb(0x0B0B0F, 1.0) }
+fn c_bar_bg() -> ui.Color { ui.Color.from_rgb(0x111118, 1.0) }
+fn c_surface() -> ui.Color { ui.Color.from_rgb(0x171721, 1.0) }
+fn c_card() -> ui.Color { ui.Color.from_rgb(0x1E1E2B, 1.0) }
+fn c_card_hover() -> ui.Color { ui.Color.from_rgb(0x28283A, 1.0) }
+fn c_border() -> ui.Color { ui.Color.from_rgb(0x2C2C3E, 1.0) }
+fn c_red() -> ui.Color { ui.Color.from_rgb(0xE50914, 1.0) }
+fn c_red_hover() -> ui.Color { ui.Color.from_rgb(0xF6121D, 1.0) }
+fn c_text() -> ui.Color { ui.Color.from_rgb(0xF5F5F7, 1.0) }
+fn c_muted() -> ui.Color { ui.Color.from_rgb(0xA4A4B4, 1.0) }
+fn c_green() -> ui.Color { ui.Color.from_rgb(0x4ADE80, 1.0) }
+
+fn now_millis() -> i64 {
+    let ns = std.perf.now_ns()
+    (ns / 1_000_000u64).to_i64()
+}
+
+pub fn resolve_data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(win_dir) && !win_dir.is_empty() {
+        return "${win_dir}\\DhakaFlix"
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        return "${home}/.dhakaflix"
+    }
+    ".dhakaflix"
+}
+
+fn is_windows_env() -> bool {
+    std.os.target() is .Windows
+}
+
+fn try_spawn(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        let res = std.sys.IoChild.detach(move child)
+        match move res {
+            .Ok { value: _ } => true
+            .Err { error } => {
+                let std.sys.IoDetachError { child: failed_child, error: _ } = move error
+                std.sys.IoChild.abort(move failed_child)
+                false
+            }
+        }
+    } catch { _ => false }
+}
+
+pub fn launch_external_player(
+    url: str,
+    subtitle_url: Option<str>,
+    preferred: str,
+) -> str needs { std.sys.Process } {
+    let on_win = is_windows_env()
+    if on_win {
+        if preferred == "vlc" || preferred == "auto" {
+            let vlc_args: Vec<str> = [url.clone()]
+            if subtitle_url is .Some(sub) { vlc_args.push("--sub-file=${sub}") }
+            if try_spawn("vlc.exe", vlc_args) { return "Opened in VLC" }
+        }
+        if preferred == "mpv" || preferred == "auto" {
+            let mpv_args: Vec<str> = [url.clone()]
+            if subtitle_url is .Some(sub) { mpv_args.push("--sub-file=${sub}") }
+            if try_spawn("mpv.exe", mpv_args) { return "Opened in mpv" }
+        }
+        let win_args: Vec<str> = ["/C", "start", "", url.clone()]
+        if try_spawn("cmd.exe", win_args) { return "Opened with Windows default player" }
+        return "Could not launch video player — copy stream URL or install VLC/mpv."
+    }
+
+    // macOS (Apple Silicon) & Linux
+    if preferred == "iina" || preferred == "auto" {
+        if try_spawn("open", ["-a", "IINA", url.clone()]) {
+            return "Opened in IINA"
+        }
+    }
+    if preferred == "vlc" || preferred == "auto" {
+        if try_spawn("open", ["-a", "VLC", url.clone()]) {
+            return "Opened in VLC"
+        }
+    }
+    if preferred == "mpv" || preferred == "auto" {
+        let mpv_args: Vec<str> = [url.clone()]
+        if subtitle_url is .Some(sub) { mpv_args.push("--sub-file=${sub}") }
+        if try_spawn("mpv", mpv_args) {
+            return "Opened in mpv"
+        }
+    }
+    if try_spawn("open", [url.clone()]) {
+        return "Opened with macOS default player"
+    }
+    if try_spawn("xdg-open", [url.clone()]) {
+        return "Opened with system player"
+    }
+    "Could not launch player — install IINA, VLC, or mpv."
+}
+
+pub fn init_state(db_path: str) -> AppState needs { std.sys.Fs } {
+    try { dhakaflix_core.init_database(db_path)? } catch { _ => {} }
+    let api_key = try { dhakaflix_core.db_get_setting(db_path, "tmdb_api_key")? } catch { _ => "" }
+    let player = try { dhakaflix_core.db_get_setting(db_path, "preferred_player")? } catch { _ => "" }
+    let eff_player = if player.is_empty() { "auto" } else { player }
+    let count = try { dhakaflix_core.db_catalog_count(db_path)? } catch { _ => 0 }
+    let history = try { dhakaflix_core.db_get_watch_history(db_path, 16)? } catch { _ => [] }
+    let recent_recs = try { dhakaflix_core.db_recent_catalog(db_path, .None, 40)? } catch { _ => [] }
+    let initial_search: Vec<dhakaflix_core.MediaItem> = []
+    for i in 0..recent_recs.len() {
+        initial_search.push(dhakaflix_core.hydrate_item_from_cache(
+            db_path,
+            dhakaflix_core.catalog_record_to_media_item(recent_recs[i].clone()),
+        ))
+    }
+
+    let cats = dhakaflix_core.catalog_categories()
+    let rows: Vec<CategoryRow> = []
+    let max_home: u64 = if cats.len() < 8 { cats.len() } else { 8 }
+    for i in 0..max_home {
+        rows.push(CategoryRow { config: cats[i].clone(), items: [], error: .None })
+    }
+
+    AppState {
+        db_path: db_path.clone(),
+        home_rows: move rows,
+        watch_history: move history,
+        search_results: move initial_search,
+        indexed_count: count,
+        index_status: if count > 0 { "${count} titles indexed locally" } else { "Tap Re-index to index all DhakaFlix libraries" },
+        tmdb_api_key: api_key,
+        preferred_player: eff_player,
+    }
+}
+
+pub fn refresh_home_state(mut s: AppState) needs { http.Client, std.sys.Fs } {
+    let cats = dhakaflix_core.catalog_categories()
+    let max_home: u64 = if cats.len() < 8 { cats.len() } else { 8 }
+    let rows: Vec<CategoryRow> = []
+    let hero: Option<dhakaflix_core.MediaItem> = .None
+    let total_items: u64 = 0
+    let ts = now_millis()
+
+    for i in 0..max_home {
+        let cat = cats[i]
+        let loaded = dhakaflix_core.load_category_preview(cat.clone(), 16)
+        let enriched: Vec<dhakaflix_core.MediaItem> = []
+        let records: Vec<dhakaflix_core.CatalogRecord> = []
+        for j in 0..loaded.len() {
+            let item = if !s.tmdb_api_key.is_empty() && j < 6 {
+                dhakaflix_core.enrich_item_with_tmdb(s.db_path, s.tmdb_api_key, loaded[j].clone(), ts)
+            } else {
+                dhakaflix_core.hydrate_item_from_cache(s.db_path, loaded[j].clone())
+            }
+            if hero.is_none() {
+                hero = .Some(item.clone())
+            }
+            records.push(dhakaflix_core.entry_to_catalog_record(
+                dhakaflix_core.RemoteEntry {
+                    name: item.raw_name.clone(),
+                    full_url: item.url.clone(),
+                    path: dhakaflix_core.url_raw_path(item.url),
+                    is_directory: item.is_directory,
+                    modified_millis: item.modified_millis,
+                },
+                cat.id,
+                cat.title,
+                cat.media_type,
+                item.parent_path.clone(),
+                ts,
+            ))
+            enriched.push(move item)
+        }
+        if !records.is_empty() {
+            try { dhakaflix_core.db_upsert_catalog(s.db_path, records.view_of())? } catch { _ => {} }
+        }
+        total_items += enriched.len()
+        rows.push(CategoryRow {
+            config: cat.clone(),
+            items: move enriched,
+            error: if total_items == 0 { .Some("Unreachable") } else { .None },
+        })
+    }
+
+    s.home_rows = move rows
+    s.hero_item = move hero
+    s.indexed_count = try { dhakaflix_core.db_catalog_count(s.db_path)? } catch { _ => s.indexed_count }
+    s.watch_history = try { dhakaflix_core.db_get_watch_history(s.db_path, 16)? } catch { _ => s.watch_history.clone() }
+    s.network_warning = if total_items == 0 {
+        .Some("Could not reach DhakaFlix (172.16.50.x). Connect to your ISP Wi-Fi and click Refresh.")
+    } else {
+        .None
+    }
+}
+
+pub fn navigate_to_tab(mut s: AppState, target: Tab) {
+    if target == s.active_tab { return }
+    if target == .Home {
+        s.tab_back_stack.clear()
+    } else {
+        // Remove duplicate target from stack before pushing current tab
+        let filtered: Vec<Tab> = []
+        for i in 0..s.tab_back_stack.len() {
+            if s.tab_back_stack[i] != target {
+                filtered.push(s.tab_back_stack[i])
+            }
+        }
+        filtered.push(s.active_tab)
+        s.tab_back_stack = move filtered
+    }
+    s.active_tab = target
+}
+
+pub fn handle_back(mut s: AppState) -> bool {
+    if s.selected_item.is_some() {
+        s.selected_item = .None
+        s.detail_files.clear()
+        s.detail_note = ""
+        return true
+    }
+    if s.active_tab == .Browse && !s.browse_stack.is_empty() {
+        let _ = s.browse_stack.pop() catch { _ => BrowseLevel { title: "", url: "" } }
+        if s.browse_stack.is_empty() {
+            s.browse_entries.clear()
+        }
+        return true
+    }
+    if s.active_tab != .Home {
+        let prev: Tab = s.tab_back_stack.pop() catch { _ => .Home }
+        if prev == .Home { s.tab_back_stack.clear() }
+        s.active_tab = prev
+        return true
+    }
+    false
+}
+
+pub fn on_message(
+    mut s: AppState,
+    move msg: Msg,
+    mut _cmds: ui.Cmds<Msg>,
+) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match move msg {
+        .SelectTab(tab) => {
+            s.selected_item = .None
+            navigate_to_tab(mut s, tab)
+            if tab == .Search {
+                let ts = now_millis()
+                s.search_results = dhakaflix_core.search_catalog_hybrid(
+                    s.db_path,
+                    s.search_query,
+                    s.search_category_id.clone(),
+                    false,
+                    80,
+                    ts,
+                )
+                s.indexed_count = try { dhakaflix_core.db_catalog_count(s.db_path)? } catch { _ => s.indexed_count }
+            }
+        }
+        .GoBack => {
+            let was_browse_sub = s.selected_item.is_none() && s.active_tab == .Browse && s.browse_stack.len() > 1
+            let _ = handle_back(mut s)
+            if was_browse_sub && !s.browse_stack.is_empty() {
+                let last_idx = s.browse_stack.len() - 1
+                let url = s.browse_stack[last_idx].url.clone()
+                s.browse_entries = dhakaflix_core.list_directory(url)
+            }
+        }
+        .RefreshHome => {
+            refresh_home_state(mut s)
+            s.status_banner = "Catalog refreshed"
+        }
+        .SelectItem(item) => {
+            let ts = now_millis()
+            let enriched = dhakaflix_core.enrich_item_with_tmdb(s.db_path, s.tmdb_api_key, item.clone(), ts)
+            let files = dhakaflix_core.resolve_playable_files(enriched.url, enriched.is_directory)
+            s.detail_note = if files.is_empty() {
+                "No direct video files found at this level. Use the Browse tab to inspect nested folders."
+            } else {
+                "${files.len()} stream(s) ready"
+            }
+            s.detail_files = move files
+            s.selected_item = .Some(move enriched)
+        }
+        .PlayFile { url, title, subtitle, poster } => {
+            let note = launch_external_player(url, subtitle.clone(), s.preferred_player)
+            s.status_banner = note
+            let ts = now_millis()
+            try {
+                dhakaflix_core.db_save_watch_history(s.db_path, dhakaflix_core.WatchHistoryEntry {
+                    stream_url: url,
+                    title,
+                    subtitle_url: subtitle,
+                    poster_url: poster,
+                    position_ms: 0,
+                    duration_ms: 0,
+                    updated_at: ts,
+                })?
+                s.watch_history = dhakaflix_core.db_get_watch_history(s.db_path, 16)?
+            } catch { _ => {} }
+        }
+        .BrowseRoot => {
+            s.browse_stack.clear()
+            s.browse_entries.clear()
+        }
+        .BrowseOpen { title, url } => {
+            s.browse_stack.push(BrowseLevel { title: title.clone(), url: url.clone() })
+            let fetched = dhakaflix_core.list_directory(url)
+            // Opportunistically index browsed folders into SQLite catalog
+            let ts = now_millis()
+            let matched = dhakaflix_core.find_category_by_url(url)
+            let cat_id = if matched is .Some(m) { m.id.clone() } else { "browse" }
+            let cat_title = if matched is .Some(m) { m.title.clone() } else { title.clone() }
+            let media_type = if matched is .Some(m) { m.media_type } else { dhakaflix_core.infer_media_type(title) }
+            let recs: Vec<dhakaflix_core.CatalogRecord> = []
+            for i in 0..fetched.len() {
+                let e = fetched[i]
+                if e.is_directory {
+                    if dhakaflix_core.is_non_media_folder(e.name) ||
+                        dhakaflix_core.is_season_folder(e.name) ||
+                        dhakaflix_core.is_year_bucket_folder(e.name) ||
+                        dhakaflix_core.is_alpha_range_bucket_folder(e.name) {
+                        continue
+                    }
+                } else if !dhakaflix_core.is_video_file(e.name) {
+                    continue
+                }
+                recs.push(dhakaflix_core.entry_to_catalog_record(
+                    e.clone(),
+                    cat_id,
+                    cat_title,
+                    media_type,
+                    dhakaflix_core.build_parent_breadcrumb(e.full_url, cat_title),
+                    ts,
+                ))
+            }
+            if !recs.is_empty() {
+                try { dhakaflix_core.db_upsert_catalog(s.db_path, recs.view_of())? } catch { _ => {} }
+                s.indexed_count = try { dhakaflix_core.db_catalog_count(s.db_path)? } catch { _ => s.indexed_count }
+            }
+            s.browse_entries = move fetched
+        }
+        .BrowseBack => {
+            if s.browse_stack.len() <= 1 {
+                s.browse_stack.clear()
+                s.browse_entries.clear()
+            } else {
+                let _ = s.browse_stack.pop() catch { _ => BrowseLevel { title: "", url: "" } }
+                let idx = s.browse_stack.len() - 1
+                let url = s.browse_stack[idx].url.clone()
+                s.browse_entries = dhakaflix_core.list_directory(url)
+            }
+        }
+        .SearchQueryChanged(q) => {
+            s.search_query = q
+            let ts = now_millis()
+            s.search_results = dhakaflix_core.search_catalog_hybrid(
+                s.db_path,
+                s.search_query,
+                s.search_category_id.clone(),
+                false,
+                80,
+                ts,
+            )
+        }
+        .SearchSubmit => {
+            let ts = now_millis()
+            s.search_results = dhakaflix_core.search_catalog_hybrid(
+                s.db_path,
+                s.search_query,
+                s.search_category_id.clone(),
+                s.search_live_server,
+                100,
+                ts,
+            )
+            s.indexed_count = try { dhakaflix_core.db_catalog_count(s.db_path)? } catch { _ => s.indexed_count }
+        }
+        .SearchToggleLive => {
+            s.search_live_server = !s.search_live_server
+        }
+        .SearchSelectCategory(cid) => {
+            s.search_category_id = move cid
+            let ts = now_millis()
+            s.search_results = dhakaflix_core.search_catalog_hybrid(
+                s.db_path,
+                s.search_query,
+                s.search_category_id.clone(),
+                false,
+                80,
+                ts,
+            )
+        }
+        .ReindexCatalog => {
+            let ts = now_millis()
+            let summary = dhakaflix_core.crawl_full_catalog(s.db_path, ts)
+            s.indexed_count = summary.total_indexed
+            s.index_status = if summary.error is .Some(err) {
+                err
+            } else {
+                "${summary.total_indexed} titles indexed across ${summary.categories_scanned} sources"
+            }
+            s.search_results = dhakaflix_core.search_catalog_hybrid(
+                s.db_path,
+                s.search_query,
+                s.search_category_id.clone(),
+                false,
+                80,
+                ts,
+            )
+        }
+        .TmdbKeyChanged(k) => {
+            s.tmdb_api_key = k
+        }
+        .SaveSettings => {
+            try {
+                dhakaflix_core.db_set_setting(s.db_path, "tmdb_api_key", s.tmdb_api_key.trim())?
+                dhakaflix_core.db_set_setting(s.db_path, "preferred_player", s.preferred_player)?
+            } catch { _ => {} }
+            s.status_banner = "Settings saved"
+        }
+        .SelectPlayer(p) => {
+            s.preferred_player = p.clone()
+            try { dhakaflix_core.db_set_setting(s.db_path, "preferred_player", p)? } catch { _ => {} }
+            s.status_banner = "Player set to ${s.preferred_player}"
+        }
+    }
+}
+
+fn draw_pill_button(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(if active { c_red() } else { c_card() }),
+        hover_bg: .Some(if active { c_red_hover() } else { c_card_hover() }),
+        color: .Some(c_text()),
+        radius: 8.0,
+        pad: ui.Insets.xy(14.0, 8.0),
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
+        v.text("${key}_lbl", label, ui.StyleId.none())
+        v.on_click(move msg)
+    }
+}
+
+fn draw_topbar(s: AppState, mut v: ui.View<Msg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(c_bar_bg()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        pad: ui.Insets.xy(20.0, 12.0),
+    })
+    let brand_st = v.style(ui.Style {
+        color: .Some(c_red()),
+        font: ui.Font.sized(22.0, ui.FACE_BOLD),
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(c_muted()),
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+    })
+
+    let show_back = s.selected_item.is_some() || s.active_tab != .Home
+    v.row("topbar", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: bar_st }) { mut v =>
+        if show_back {
+            draw_pill_button(mut v, "nav_back", "← Back", false, .GoBack)
+        }
+        v.text("brand", "DHAKAFLIX", brand_st)
+        v.space()
+        draw_pill_button(mut v, "tab_home", "Home", s.selected_item.is_none() && s.active_tab == .Home, .SelectTab(.Home))
+        draw_pill_button(mut v, "tab_browse", "Browse", s.selected_item.is_none() && s.active_tab == .Browse, .SelectTab(.Browse))
+        draw_pill_button(mut v, "tab_search", "Search", s.selected_item.is_none() && s.active_tab == .Search, .SelectTab(.Search))
+        draw_pill_button(mut v, "tab_settings", "Settings", s.selected_item.is_none() && s.active_tab == .Settings, .SelectTab(.Settings))
+        v.space()
+        if !s.status_banner.is_empty() {
+            v.text("status_note", s.status_banner, muted_st)
+        }
+        draw_pill_button(mut v, "btn_refresh", "Refresh", false, .RefreshHome)
+    }
+}
+
+fn draw_media_card(mut v: ui.View<Msg>, key: str, item: dhakaflix_core.MediaItem) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_card()),
+        hover_bg: .Some(c_card_hover()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        radius: 10.0,
+        pad: ui.Insets.all(12.0),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(c_text()),
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD),
+    })
+    let meta_st = v.style(ui.Style {
+        color: .Some(c_muted()),
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR),
+    })
+    let badge_st = v.style(ui.Style {
+        bg: .Some(c_red()),
+        color: .Some(c_text()),
+        radius: 4.0,
+        pad: ui.Insets.xy(6.0, 2.0),
+        font: ui.Font.sized(10.0, ui.FACE_BOLD),
+    })
+
+    v.col(key, ui.Box { w: .Fixed { pt: 168.0 }, h: .Fixed { pt: 132.0 }, gap: 6.0, style: card_st }) { mut v =>
+        v.row("${key}_top", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+            let kind = match item.media_type {
+                .Series => "SERIES"
+                .Movie => "MOVIE"
+                .Other => "MEDIA"
+            }
+            v.text("${key}_kind", kind, meta_st)
+            if item.quality is .Some(q) {
+                v.row("${key}_qbox", ui.Box { w: .Hug, h: .Hug, style: badge_st }) { mut v =>
+                    v.text("${key}_q", q, ui.StyleId.none())
+                }
+            }
+        }
+        v.text("${key}_title", item.title, title_st)
+        v.space()
+        let sub = if item.year is .Some(y) { "${y}" } else { item.category_title.clone() }
+        v.text("${key}_sub", sub, meta_st)
+        v.on_click(.SelectItem(item.clone()))
+    }
+}
+
+fn draw_home(s: AppState, mut v: ui.View<Msg>) {
+    let sec_st = v.style(ui.Style {
+        color: .Some(c_text()),
+        font: ui.Font.sized(18.0, ui.FACE_BOLD),
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(c_muted()),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+    })
+    let hero_st = v.style(ui.Style {
+        bg: .Some(c_surface()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        radius: 14.0,
+        pad: ui.Insets.all(24.0),
+    })
+    let hero_title_st = v.style(ui.Style {
+        color: .Some(c_text()),
+        font: ui.Font.sized(28.0, ui.FACE_BOLD),
+    })
+    let red_meta_st = v.style(ui.Style {
+        color: .Some(c_red()),
+        font: ui.Font.sized(12.0, ui.FACE_BOLD),
+    })
+
+    v.scroll("home_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(20.0) }) { mut v =>
+        v.col("home_col", ui.Box { w: .Fill, h: .Hug, gap: 22.0 }) { mut v =>
+            if s.network_warning is .Some(warn) {
+                v.row("net_warn", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: hero_st }) { mut v =>
+                    v.text("warn_txt", warn, muted_st)
+                    v.space()
+                    draw_pill_button(mut v, "warn_retry", "Retry Connection", true, .RefreshHome)
+                }
+            }
+
+            if s.hero_item is .Some(hero) {
+                v.col("hero_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: hero_st }) { mut v =>
+                    let badge = if hero.year is .Some(y) {
+                        if hero.quality is .Some(q) { "${y} • ${q} • ${hero.category_title}" } else { "${y} • ${hero.category_title}" }
+                    } else {
+                        hero.category_title.clone()
+                    }
+                    v.text("hero_badge", badge, red_meta_st)
+                    v.text("hero_title", hero.title, hero_title_st)
+                    if hero.overview is .Some(ov) && !ov.is_empty() {
+                        v.text("hero_ov", ov, muted_st)
+                    }
+                    v.row("hero_actions", ui.Box { w: .Hug, h: .Hug, gap: 10.0 }) { mut v =>
+                        draw_pill_button(mut v, "hero_play", "▶ Watch Now", true, .SelectItem(hero.clone()))
+                    }
+                }
+            }
+
+            if !s.watch_history.is_empty() {
+                v.col("cw_sec", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                    v.text("cw_hdr", "Continue Watching", sec_st)
+                    v.row("cw_row", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                        let max_cw = if s.watch_history.len() < 6 { s.watch_history.len() } else { 6 }
+                        for i in 0..max_cw {
+                            let h = s.watch_history[i]
+                            draw_pill_button(
+                                mut v,
+                                "cw_${i}",
+                                "▶ ${h.title}",
+                                false,
+                                .PlayFile { url: h.stream_url.clone(), title: h.title.clone(), subtitle: h.subtitle_url.clone(), poster: h.poster_url.clone() },
+                            )
+                        }
+                    }
+                }
+            }
+
+            for r in 0..s.home_rows.len() {
+                let row = s.home_rows[r]
+                v.col("row_${r}", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                    v.text("row_t_${r}", row.config.title, sec_st)
+                    if row.items.is_empty() {
+                        let msg = row.error ?? "Click Refresh on ISP Wi-Fi to load latest titles"
+                        v.text("row_e_${r}", msg, muted_st)
+                    } else {
+                        v.scroll("row_sc_${r}", ui.Box { w: .Fill, h: .Fixed { pt: 144.0 } }) { mut v =>
+                            v.row("row_cards_${r}", ui.Box { w: .Hug, h: .Hug, gap: 12.0 }) { mut v =>
+                                for c in 0..row.items.len() {
+                                    draw_media_card(mut v, "card_${r}_${c}", row.items[c].clone())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_detail(s: AppState, item: dhakaflix_core.MediaItem, mut v: ui.View<Msg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_surface()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        radius: 12.0,
+        pad: ui.Insets.all(20.0),
+    })
+    let stream_st = v.style(ui.Style {
+        bg: .Some(c_card()),
+        hover_bg: .Some(c_card_hover()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        radius: 10.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(c_text()),
+        font: ui.Font.sized(26.0, ui.FACE_BOLD),
+    })
+    let sec_st = v.style(ui.Style {
+        color: .Some(c_text()),
+        font: ui.Font.sized(16.0, ui.FACE_BOLD),
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(c_muted()),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+    })
+    let red_st = v.style(ui.Style {
+        color: .Some(c_red()),
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+    })
+    let green_st = v.style(ui.Style {
+        color: .Some(c_green()),
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+    })
+
+    v.scroll("detail_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(20.0) }) { mut v =>
+        v.col("detail_col", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }) { mut v =>
+            v.col("detail_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+                v.text("d_title", item.title, title_st)
+                let meta_parts: Vec<str> = []
+                if item.year is .Some(y) { meta_parts.push("${y}") }
+                if item.quality is .Some(q) { meta_parts.push(q.clone()) }
+                if item.rating is .Some(rt) { meta_parts.push("TMDB ${rt}") }
+                if !meta_parts.is_empty() {
+                    v.text("d_meta", std.text.join(meta_parts, " • "), muted_st)
+                }
+                let loc = if item.parent_path.is_empty() { item.category_title.clone() } else { item.parent_path.clone() }
+                if !loc.is_empty() {
+                    v.text("d_loc", loc, red_st)
+                }
+                if item.overview is .Some(ov) && !ov.is_empty() {
+                    v.text("d_ov", ov, muted_st)
+                }
+            }
+
+            v.text("d_streams_hdr", "Available Streams (${s.detail_files.len()})", sec_st)
+            if s.detail_files.is_empty() {
+                v.text("d_empty", s.detail_note, muted_st)
+            } else {
+                for i in 0..s.detail_files.len() {
+                    let f = s.detail_files[i]
+                    v.row("stream_${i}", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: stream_st }) { mut v =>
+                        v.col("stream_info_${i}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                            v.text("sn_${i}", f.name, sec_st)
+                            if !f.subtitle_urls.is_empty() {
+                                v.text("ss_${i}", "${f.subtitle_urls.len()} subtitle file(s) auto-detected", green_st)
+                            }
+                        }
+                        let first_sub: Option<str> = if f.subtitle_urls.is_empty() { .None } else { .Some(f.subtitle_urls[0].clone()) }
+                        draw_pill_button(
+                            mut v,
+                            "play_${i}",
+                            "▶ Play",
+                            true,
+                            .PlayFile { url: f.url.clone(), title: item.title.clone(), subtitle: first_sub, poster: item.poster_url.clone() },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_browse(s: AppState, mut v: ui.View<Msg>) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(c_card()),
+        hover_bg: .Some(c_card_hover()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        radius: 8.0,
+        pad: ui.Insets.xy(14.0, 12.0),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(c_text()),
+        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD),
+    })
+    let hdr_st = v.style(ui.Style {
+        color: .Some(c_text()),
+        font: ui.Font.sized(20.0, ui.FACE_BOLD),
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(c_muted()),
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+    })
+
+    v.scroll("browse_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(20.0) }) { mut v =>
+        v.col("browse_col", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+            v.row("browse_head", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                if !s.browse_stack.is_empty() {
+                    draw_pill_button(mut v, "b_up", "← Up", false, .BrowseBack)
+                    draw_pill_button(mut v, "b_root", "All Libraries", false, .BrowseRoot)
+                }
+                let heading = if s.browse_stack.is_empty() {
+                    "All DhakaFlix Libraries"
+                } else {
+                    s.browse_stack[s.browse_stack.len() - 1].title.clone()
+                }
+                v.text("b_heading", heading, hdr_st)
+            }
+
+            if s.browse_stack.is_empty() {
+                let cats = dhakaflix_core.catalog_categories()
+                for i in 0..cats.len() {
+                    let c = cats[i]
+                    v.row("bcat_${i}", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: row_st }) { mut v =>
+                        v.col("bcat_l_${i}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text("bcat_t_${i}", "📁  ${c.title}", title_st)
+                            v.text("bcat_u_${i}", c.url, muted_st)
+                        }
+                        v.on_click(.BrowseOpen { title: c.title.clone(), url: c.url.clone() })
+                    }
+                }
+            } else {
+                let first_sub: Option<str> = .None
+                for i in 0..s.browse_entries.len() {
+                    if !s.browse_entries[i].is_directory && dhakaflix_core.is_subtitle_file(s.browse_entries[i].name) {
+                        first_sub = .Some(s.browse_entries[i].full_url.clone())
+                        break
+                    }
+                }
+                if s.browse_entries.is_empty() {
+                    v.text("b_empty", "Folder is empty or server unreachable.", muted_st)
+                } else {
+                    for i in 0..s.browse_entries.len() {
+                        let e = s.browse_entries[i]
+                        let is_vid = !e.is_directory && dhakaflix_core.is_video_file(e.name)
+                        let icon = if e.is_directory { "📁" } else if is_vid { "🎬" } else { "📄" }
+                        v.row("bent_${i}", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: row_st }) { mut v =>
+                            v.text("bent_t_${i}", "${icon}  ${e.name}", title_st)
+                            if e.is_directory {
+                                v.on_click(.BrowseOpen { title: e.name.clone(), url: e.full_url.clone() })
+                            } else if is_vid {
+                                let clean = dhakaflix_core.parse_title(e.name).clean_title
+                                v.on_click(.PlayFile { url: e.full_url.clone(), title: clean, subtitle: first_sub.clone(), poster: .None })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_search(s: AppState, mut v: ui.View<Msg>) {
+    let field_st = v.style(ui.Style {
+        bg: .Some(c_surface()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        color: .Some(c_text()),
+        radius: 8.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(c_card()),
+        hover_bg: .Some(c_card_hover()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        radius: 10.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(c_text()),
+        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD),
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(c_muted()),
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+    })
+    let red_st = v.style(ui.Style {
+        color: .Some(c_red()),
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+    })
+
+    v.col("search_root", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.all(20.0) }) { mut v =>
+        v.row("search_bar", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.field(
+                "search_input",
+                "Search all movies, series, anime, years...",
+                s.search_query,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: field_st },
+                { move q => .SearchQueryChanged(q) },
+            )
+            draw_pill_button(mut v, "btn_search_go", "Search", true, .SearchSubmit)
+            let live_lbl = if s.search_live_server { "Live: ON" } else { "Live: OFF" }
+            draw_pill_button(mut v, "btn_live", live_lbl, s.search_live_server, .SearchToggleLive)
+            draw_pill_button(mut v, "btn_reindex", "Re-index All", false, .ReindexCatalog)
+        }
+
+        v.row("search_status", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("idx_txt", "${s.indexed_count} titles indexed • ${s.index_status}", muted_st)
+            v.text("res_cnt", "${s.search_results.len()} result(s)", muted_st)
+        }
+
+        v.scroll("chips_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 42.0 } }) { mut v =>
+            v.row("chips_row", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                draw_pill_button(mut v, "chip_all", "All", s.search_category_id.is_none(), .SearchSelectCategory(.None))
+                let cats = dhakaflix_core.catalog_categories()
+                for i in 0..cats.len() {
+                    let c = cats[i]
+                    let is_sel = if s.search_category_id is .Some(cid) { cid == c.id } else { false }
+                    draw_pill_button(mut v, "chip_${i}", c.title, is_sel, .SearchSelectCategory(.Some(c.id.clone())))
+                }
+            }
+        }
+
+        v.scroll("search_results_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("search_results_col", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                if s.search_results.is_empty() {
+                    v.text("s_empty", "No matching titles yet. Click 'Re-index All' while on your ISP Wi-Fi to crawl all 13 DhakaFlix libraries.", muted_st)
+                } else {
+                    for i in 0..s.search_results.len() {
+                        let it = s.search_results[i]
+                        v.col("sr_${i}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: row_st }) { mut v =>
+                            v.text("sr_t_${i}", it.title, title_st)
+                            let meta: Vec<str> = []
+                            if it.year is .Some(y) { meta.push("${y}") }
+                            if it.quality is .Some(q) { meta.push(q.clone()) }
+                            if !meta.is_empty() {
+                                v.text("sr_m_${i}", std.text.join(meta, " • "), muted_st)
+                            }
+                            let loc = if it.parent_path.is_empty() { it.category_title.clone() } else { it.parent_path.clone() }
+                            if !loc.is_empty() {
+                                v.text("sr_l_${i}", loc, red_st)
+                            }
+                            v.on_click(.SelectItem(it.clone()))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_surface()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        radius: 12.0,
+        pad: ui.Insets.all(20.0),
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(c_card()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        color: .Some(c_text()),
+        radius: 8.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
+    let hdr_st = v.style(ui.Style {
+        color: .Some(c_text()),
+        font: ui.Font.sized(18.0, ui.FACE_BOLD),
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(c_muted()),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+    })
+
+    v.scroll("settings_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(20.0) }) { mut v =>
+        v.col("settings_col", ui.Box { w: .Fill, h: .Hug, gap: 18.0 }) { mut v =>
+            v.col("tmdb_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+                v.text("tmdb_hdr", "TMDB v3 API Key (Optional)", hdr_st)
+                v.text("tmdb_desc", "Paste a free TMDB v3 API key from themoviedb.org to enrich titles with synopses, ratings, and posters (cached in local SQLite).", muted_st)
+                v.field(
+                    "tmdb_field",
+                    "TMDB v3 API Key",
+                    s.tmdb_api_key,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: field_st },
+                    { move k => .TmdbKeyChanged(k) },
+                )
+                draw_pill_button(mut v, "save_tmdb", "Save Settings", true, .SaveSettings)
+            }
+
+            v.col("player_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+                v.text("player_hdr", "Video Player (macOS & Windows)", hdr_st)
+                v.text("player_desc", "Choose which external player launches HTTP streams (with auto-detected .srt/.vtt subtitles when supported).", muted_st)
+                v.row("player_row", ui.Box { w: .Hug, h: .Hug, gap: 10.0 }) { mut v =>
+                    draw_pill_button(mut v, "pl_auto", "Auto", s.preferred_player == "auto", .SelectPlayer("auto"))
+                    draw_pill_button(mut v, "pl_iina", "IINA (Mac)", s.preferred_player == "iina", .SelectPlayer("iina"))
+                    draw_pill_button(mut v, "pl_vlc", "VLC", s.preferred_player == "vlc", .SelectPlayer("vlc"))
+                    draw_pill_button(mut v, "pl_mpv", "mpv", s.preferred_player == "mpv", .SelectPlayer("mpv"))
+                    draw_pill_button(mut v, "pl_sys", "System Default", s.preferred_player == "system", .SelectPlayer("system"))
+                }
+            }
+
+            v.col("idx_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+                v.text("idx_hdr", "Full Search Catalog Index (Blood bsqlite)", hdr_st)
+                v.text("idx_desc", "${s.indexed_count} titles indexed locally • DB: ${s.db_path}", muted_st)
+                draw_pill_button(mut v, "settings_reindex", "Rebuild Full Search Index", false, .ReindexCatalog)
+            }
+        }
+    }
+}
+
+pub fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style { bg: .Some(c_deep_black()) })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .GoBack)
+        draw_topbar(s, mut v)
+        if s.selected_item is .Some(item) {
+            draw_detail(s, item.clone(), mut v)
+        } else {
+            match s.active_tab {
+                .Home => draw_home(s, mut v)
+                .Browse => draw_browse(s, mut v)
+                .Search => draw_search(s, mut v)
+                .Settings => draw_settings(s, mut v)
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        http.DnsLookup,
+        tls.Unaudited,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        ui.WindowHost,
+    } {
+        let data_dir = resolve_data_dir()
+        try { std.sys.Fs.make_dir_all(data_dir)? } catch { _ => {} }
+        let db_path = std.path.join(data_dir, "dhakaflix.db")
+        let state = init_state(db_path)
+        refresh_home_state(mut state)
+        ui.app.run(
+            "DhakaFlix",
+            1180.0,
+            760.0,
+            move state,
+            draw,
+            { mut s, move msg, mut cmds => on_message(mut s, move msg, mut cmds) },
+        )
+    }
+}

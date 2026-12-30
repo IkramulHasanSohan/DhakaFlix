@@ -1,0 +1,10 @@
+Package {
+    name: "dhakaflix_ffi"
+    version: "2.0.0"
+    ffi: Ffi {
+        symbols: ["dhakaflix_*"]
+    }
+    deps: [
+        Dep { name: "dhakaflix_core", source: .Path { path: "../core" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+}

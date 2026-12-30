@@ -1,0 +1,131 @@
+namespace dhakaflix_ffi
+
+@derive(std.Json, std.Eq)
+pub struct ScoreRequest {
+    pub clean_title: str
+    pub raw_name: str
+    pub search_text: str
+    pub is_directory: bool = false
+    pub query: str
+}
+
+fn write_out(src: str, mut out: [u8]) -> u64 {
+    let bytes = std.bytes.of_str(src)
+    let n = bytes.len()
+    if n <= out.len() {
+        for i in 0..n {
+            out[i] = bytes[i]
+        }
+    }
+    n
+}
+
+/// Returns the DhakaFlix Blood core engine version code (e.g. 20000 for v2.0.0).
+@export("dhakaflix_blood_version")
+pub fn version_code() -> u32 {
+    20000
+}
+
+/// Parses a raw file/folder name into a JSON-encoded `ParsedTitle`.
+/// Writes UTF-8 JSON into `out` when `out.len() >= required`, and returns `required` byte length.
+@export("dhakaflix_parse_title")
+pub fn ffi_parse_title(input: [u8], mut out: [u8]) -> u64 {
+    let raw = std.text.from_utf8_lossy(input)
+    let parsed = dhakaflix_core.parse_title(raw)
+    let encoded = std.json.encode(parsed)
+    write_out(encoded, mut out)
+}
+
+/// Returns 1 if `name` at `depth` is an organizational bucket folder (years, A-Z ranges, language buckets), else 0.
+@export("dhakaflix_is_bucket_folder")
+pub fn ffi_is_bucket_folder(name: [u8], depth: u64, has_year_folders: u32) -> u32 {
+    let s = std.text.from_utf8_lossy(name)
+    if dhakaflix_core.is_candidate_bucket_folder(s, depth, has_year_folders != 0u32) {
+        1u32
+    } else {
+        0u32
+    }
+}
+
+/// Parses an h5ai JSON directory response into a JSON array of `RemoteEntry`.
+@export("dhakaflix_parse_h5ai_json")
+pub fn ffi_parse_h5ai_json(body: [u8], origin: [u8], raw_path: [u8], mut out: [u8]) -> u64 {
+    let b = std.text.from_utf8_lossy(body)
+    let o = std.text.from_utf8_lossy(origin)
+    let p = std.text.from_utf8_lossy(raw_path)
+    let entries = dhakaflix_core.parse_h5ai_json(b, o, p)
+    let encoded = std.json.encode(entries)
+    write_out(encoded, mut out)
+}
+
+/// Parses an h5ai JSON server-search response into a JSON array of `RemoteEntry`.
+@export("dhakaflix_parse_h5ai_search_json")
+pub fn ffi_parse_h5ai_search_json(body: [u8], origin: [u8], raw_path: [u8], mut out: [u8]) -> u64 {
+    let b = std.text.from_utf8_lossy(body)
+    let o = std.text.from_utf8_lossy(origin)
+    let p = std.text.from_utf8_lossy(raw_path)
+    let entries = dhakaflix_core.parse_h5ai_search_json(b, o, p)
+    let encoded = std.json.encode(entries)
+    write_out(encoded, mut out)
+}
+
+/// Parses an h5ai HTML `#fallback table` response into a JSON array of `RemoteEntry`.
+@export("dhakaflix_parse_h5ai_html")
+pub fn ffi_parse_h5ai_html(
+    html: [u8],
+    origin: [u8],
+    norm_url: [u8],
+    raw_path: [u8],
+    mut out: [u8],
+) -> u64 {
+    let h = std.text.from_utf8_lossy(html)
+    let o = std.text.from_utf8_lossy(origin)
+    let u = std.text.from_utf8_lossy(norm_url)
+    let p = std.text.from_utf8_lossy(raw_path)
+    let entries = dhakaflix_core.parse_h5ai_html(h, o, u, p)
+    let encoded = std.json.encode(entries)
+    write_out(encoded, mut out)
+}
+
+/// Computes relevance score for a candidate catalog item against a user query.
+/// Takes JSON-encoded `ScoreRequest`; returns 0 if invalid JSON or non-matching.
+@export("dhakaflix_score_match")
+pub fn ffi_score_match(req_json: [u8]) -> i64 {
+    let raw = std.text.from_utf8_lossy(req_json)
+    let req = std.json.decode<ScoreRequest>(raw) catch { _ => return 0 }
+    let norm_q = dhakaflix_core.normalize_for_search(req.query)
+    if norm_q.is_empty() { return 0 }
+    let compact_q = norm_q.replace(" ", "")
+    let raw_toks = norm_q.split(" ")
+    let toks: Vec<str> = []
+    for i in 0..raw_toks.len() {
+        if !raw_toks[i].is_empty() {
+            toks.push(raw_toks[i].clone())
+        }
+    }
+    dhakaflix_core.score_match(
+        req.clean_title,
+        req.raw_name,
+        req.search_text,
+        req.is_directory,
+        norm_q,
+        compact_q,
+        toks[..],
+    )
+}
+
+/// Returns the JSON array of all 13 DhakaFlix library categories.
+@export("dhakaflix_catalog_json")
+pub fn ffi_catalog_json(mut out: [u8]) -> u64 {
+    let cats = dhakaflix_core.catalog_categories()
+    let encoded = std.json.encode(cats)
+    write_out(encoded, mut out)
+}
+
+/// Normalizes text for DhakaFlix search matching (lowercased, punctuation stripped).
+@export("dhakaflix_normalize_search")
+pub fn ffi_normalize_search(input: [u8], mut out: [u8]) -> u64 {
+    let s = std.text.from_utf8_lossy(input)
+    let norm = dhakaflix_core.normalize_for_search(s)
+    write_out(norm, mut out)
+}

@@ -100,6 +100,8 @@ class H5aiClient(
                 val body = resp.body?.string().orEmpty()
                 if (!body.trimStart().startsWith("{")) return@use emptyList()
 
+                BloodBridge.parseH5aiSearchJson(body, origin, rawPath)?.let { return@use it }
+
                 val parsed = json.decodeFromString<H5aiSearchResponse>(body)
                 parsed.search.mapNotNull { item ->
                     val href = item.href
@@ -152,6 +154,8 @@ class H5aiClient(
             val body = resp.body?.string().orEmpty()
             if (!body.trimStart().startsWith("{")) return emptyList()
 
+            BloodBridge.parseH5aiJson(body, origin, rawPath)?.let { return it }
+
             val parsed = json.decodeFromString<H5aiResponse>(body)
             val decodedCurrentPath = normalizeDecodedPath(rawPath)
 
@@ -198,6 +202,7 @@ class H5aiClient(
         okHttp.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return emptyList()
             val html = resp.body?.string().orEmpty()
+            BloodBridge.parseH5aiHtml(html, origin, normalizedUrl, rawPath)?.let { return it }
             val doc = Jsoup.parse(html, normalizedUrl)
 
             val rows = doc.select("#fallback table tr")

@@ -15,7 +15,24 @@ android {
         minSdk = 24
         targetSdk = 35
         versionCode = System.getenv("APP_VERSION_CODE")?.toIntOrNull() ?: 1
-        versionName = System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0.0"
+        versionName = System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "2.0.0"
+
+        if (file("src/main/jniLibs/arm64-v8a/libdhakaflix_blood.so").exists()) {
+            externalNativeBuild {
+                cmake {
+                    abiFilters("arm64-v8a")
+                }
+            }
+        }
+    }
+
+    if (file("src/main/jniLibs/arm64-v8a/libdhakaflix_blood.so").exists()) {
+        externalNativeBuild {
+            cmake {
+                path = file("src/main/cpp/CMakeLists.txt")
+                version = "3.22.1"
+            }
+        }
     }
 
     val keystorePath = System.getenv("KEYSTORE_FILE")
