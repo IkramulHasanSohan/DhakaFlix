@@ -234,15 +234,22 @@ test "bsqlite catalog, watch history, settings, and ranked hybrid search work en
     }
 }
 
-test "FTP server presets include DhakaFlix default and all 5 ISP FTP servers, discover categories via h5ai JSON, and recatalog cleanly" {
+test "FTP server presets include DhakaFlix default and all ISP FTP servers, discover categories via h5ai JSON, and recatalog cleanly" {
     let presets = ftp_server_presets()
-    assert presets.len() == 6
+    assert presets.len() == 11
     assert presets[0].id == "dhakaflix" && presets[0].is_default_dhakaflix
-    assert presets[1].root_url == "https://mobile.ctgmovies.com/"
-    assert presets[2].root_url == "https://media.ctgfun.com/"
-    assert presets[3].root_url == "http://30.30.30.130/data/"
-    assert presets[4].root_url == "http://172.22.22.100/"
-    assert presets[5].root_url == "http://ftpweb.mazedanetworks.net/"
+    assert presets[1].root_url == "https://media.ctgfun.com/"
+    assert presets[2].root_url == "http://30.30.30.130/data/"
+    assert presets[3].root_url == "http://172.22.22.100/"
+    assert presets[4].root_url == "http://ftpweb.mazedanetworks.net/"
+    assert presets[5].root_url == "http://main.circleftp.net/"
+    assert presets[6].root_url == "http://ftp4.circleftp.net/"
+    assert presets[7].root_url == "http://103.77.252.113/"
+    assert presets[8].root_url == "http://fs.ebox.live/"
+    assert presets[9].root_url == "http://10.16.100.206/ftps3/"
+    assert presets[10].root_url == "http://10.16.100.202/ftps10/"
+    // Removed CTG Movies falls back safely to default DhakaFlix
+    assert find_ftp_preset_by_id("ctgmovies").id == "dhakaflix"
 
     // Generic Apache/Nginx anchor fallback when #fallback table is absent
     let apache_html = "<html><body><pre><a href=\"../\">Parent Directory</a>\n<a href=\"English%20Movies/\">English Movies/</a>\n<a href=\"?C=N;O=D\">Name</a>\n<a href=\"TV%20Series/\">TV Series/</a></pre></body></html>"
@@ -278,22 +285,22 @@ test "FTP server presets include DhakaFlix default and all 5 ISP FTP servers, di
             http.ClientStubCtrl.on_post("/Hollywood%20Movies/", 200, movies_json)
             http.ClientStubCtrl.on_post("/Web%20Series/", 200, series_json)
 
-            let ctg = find_ftp_preset_by_id("ctgmovies")
-            let discovered_cats = discover_server_categories(ctg)
+            let circle = find_ftp_preset_by_id("circleftp_main")
+            let discovered_cats = discover_server_categories(circle)
             assert discovered_cats.len() == 2
             assert discovered_cats[0].title == "Hollywood Movies"
             assert discovered_cats[0].media_type == .Movie
             assert discovered_cats[1].title == "Web Series"
             assert discovered_cats[1].media_type == .Series
 
-            let summary = crawl_catalog_for_server(db_path, ctg, discovered_cats.view_of(), true, 20000)
+            let summary = crawl_catalog_for_server(db_path, circle, discovered_cats.view_of(), true, 20000)
             assert summary.total_indexed == 2
 
-            // Old DhakaFlix entry was cleared; new CTG Movies entries are searchable
-            let old_hits = search_catalog_hybrid_for_server(db_path, ctg, discovered_cats.view_of(), "Old DhakaFlix", .None, false, 20, 20000)
+            // Old DhakaFlix entry was cleared; new Circle FTP entries are searchable
+            let old_hits = search_catalog_hybrid_for_server(db_path, circle, discovered_cats.view_of(), "Old DhakaFlix", .None, false, 20, 20000)
             assert old_hits.is_empty()
 
-            let new_hits = search_catalog_hybrid_for_server(db_path, ctg, discovered_cats.view_of(), "dune", .None, false, 20, 20000)
+            let new_hits = search_catalog_hybrid_for_server(db_path, circle, discovered_cats.view_of(), "dune", .None, false, 20, 20000)
             assert new_hits.len() == 1
             assert new_hits[0].title == "Dune Part Two"
         }

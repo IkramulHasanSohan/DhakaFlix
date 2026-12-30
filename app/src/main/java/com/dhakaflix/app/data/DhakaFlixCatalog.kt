@@ -122,12 +122,6 @@ object DhakaFlixCatalog {
             isDefaultDhakaFlix = true
         ),
         FtpServerPreset(
-            id = "ctgmovies",
-            name = "CTG Movies",
-            rootUrl = "https://mobile.ctgmovies.com/",
-            isDefaultDhakaFlix = false
-        ),
-        FtpServerPreset(
             id = "ctgfun",
             name = "CTG Fun",
             rootUrl = "https://media.ctgfun.com/",
@@ -149,6 +143,42 @@ object DhakaFlixCatalog {
             id = "mazeda",
             name = "Mazeda Networks FTP",
             rootUrl = "http://ftpweb.mazedanetworks.net/",
+            isDefaultDhakaFlix = false
+        ),
+        FtpServerPreset(
+            id = "circleftp_main",
+            name = "Circle FTP (Main)",
+            rootUrl = "http://main.circleftp.net/",
+            isDefaultDhakaFlix = false
+        ),
+        FtpServerPreset(
+            id = "circleftp_ftp4",
+            name = "Circle FTP (FTP4)",
+            rootUrl = "http://ftp4.circleftp.net/",
+            isDefaultDhakaFlix = false
+        ),
+        FtpServerPreset(
+            id = "isp_103_77",
+            name = "ISP FTP (103.77.252.113)",
+            rootUrl = "http://103.77.252.113/",
+            isDefaultDhakaFlix = false
+        ),
+        FtpServerPreset(
+            id = "ebox_live",
+            name = "Ebox Live FTP",
+            rootUrl = "http://fs.ebox.live/",
+            isDefaultDhakaFlix = false
+        ),
+        FtpServerPreset(
+            id = "isp_10_16_ftps3",
+            name = "ISP FTP (10.16.100.206/ftps3)",
+            rootUrl = "http://10.16.100.206/ftps3/",
+            isDefaultDhakaFlix = false
+        ),
+        FtpServerPreset(
+            id = "isp_10_16_ftps10",
+            name = "ISP FTP (10.16.100.202/ftps10)",
+            rootUrl = "http://10.16.100.202/ftps10/",
             isDefaultDhakaFlix = false
         )
     )

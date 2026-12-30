@@ -72,7 +72,7 @@ test "desktop UI draws Home, Browse, Search, Detail, and Settings headlessly wit
         // Draw Settings (with dropdown open and confirmation dialog visible)
         s.active_tab = .Settings
         s.ftp_dropdown_open = true
-        s.pending_switch_ftp_id = .Some("ctgmovies")
+        s.pending_switch_ftp_id = .Some("circleftp_main")
         let _ = w.step_with(s, mut sh, text, draw)
         // Draw Detail
         s.selected_item = .Some(dhakaflix_core.MediaItem {

@@ -118,12 +118,6 @@ pub fn ftp_server_presets() -> Vec<FtpServerPreset> {
             is_default_dhakaflix: true,
         },
         FtpServerPreset {
-            id: "ctgmovies",
-            name: "CTG Movies",
-            root_url: "https://mobile.ctgmovies.com/",
-            is_default_dhakaflix: false,
-        },
-        FtpServerPreset {
             id: "ctgfun",
             name: "CTG Fun",
             root_url: "https://media.ctgfun.com/",
@@ -145,6 +139,42 @@ pub fn ftp_server_presets() -> Vec<FtpServerPreset> {
             id: "mazeda",
             name: "Mazeda Networks FTP",
             root_url: "http://ftpweb.mazedanetworks.net/",
+            is_default_dhakaflix: false,
+        },
+        FtpServerPreset {
+            id: "circleftp_main",
+            name: "Circle FTP (Main)",
+            root_url: "http://main.circleftp.net/",
+            is_default_dhakaflix: false,
+        },
+        FtpServerPreset {
+            id: "circleftp_ftp4",
+            name: "Circle FTP (FTP4)",
+            root_url: "http://ftp4.circleftp.net/",
+            is_default_dhakaflix: false,
+        },
+        FtpServerPreset {
+            id: "isp_103_77",
+            name: "ISP FTP (103.77.252.113)",
+            root_url: "http://103.77.252.113/",
+            is_default_dhakaflix: false,
+        },
+        FtpServerPreset {
+            id: "ebox_live",
+            name: "Ebox Live FTP",
+            root_url: "http://fs.ebox.live/",
+            is_default_dhakaflix: false,
+        },
+        FtpServerPreset {
+            id: "isp_10_16_ftps3",
+            name: "ISP FTP (10.16.100.206/ftps3)",
+            root_url: "http://10.16.100.206/ftps3/",
+            is_default_dhakaflix: false,
+        },
+        FtpServerPreset {
+            id: "isp_10_16_ftps10",
+            name: "ISP FTP (10.16.100.202/ftps10)",
+            root_url: "http://10.16.100.202/ftps10/",
             is_default_dhakaflix: false,
         },
     ]
