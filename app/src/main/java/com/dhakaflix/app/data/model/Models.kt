@@ -2,18 +2,28 @@ package com.dhakaflix.app.data.model
 
 import kotlinx.serialization.Serializable
 
+@Serializable
 enum class MediaType {
     MOVIE,
     SERIES,
     OTHER
 }
 
+@Serializable
 data class CategoryConfig(
     val id: String,
     val title: String,
     val url: String,
     val mediaType: MediaType,
     val hasYearFolders: Boolean = true
+)
+
+@Serializable
+data class FtpServerPreset(
+    val id: String,
+    val name: String,
+    val rootUrl: String,
+    val isDefaultDhakaFlix: Boolean = false
 )
 
 data class RemoteEntry(

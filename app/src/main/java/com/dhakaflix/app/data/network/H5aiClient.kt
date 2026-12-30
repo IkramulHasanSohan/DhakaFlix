@@ -252,6 +252,53 @@ class H5aiClient(
                     sizeBytes = 0L
                 )
             }
+
+            // Tertiary fallback: generic Apache/Nginx autoindex <a href> directory listing
+            if (entries.isEmpty()) {
+                val seen = HashSet<String>()
+                for (anchor in doc.select("a[href]")) {
+                    val linkText = anchor.text().trim()
+                    val rawHref = anchor.attr("href").trim()
+                    if (rawHref.isEmpty() ||
+                        rawHref == ".." ||
+                        rawHref == "../" ||
+                        rawHref == "/" ||
+                        rawHref.startsWith("?") ||
+                        rawHref.startsWith("#") ||
+                        rawHref.startsWith("javascript:", ignoreCase = true) ||
+                        rawHref.startsWith("mailto:", ignoreCase = true) ||
+                        linkText.equals("Parent Directory", ignoreCase = true) ||
+                        rawHref.startsWith("http://browsehappy") ||
+                        rawHref.contains("larsjung.de") ||
+                        rawHref.contains("/_h5ai/")
+                    ) {
+                        continue
+                    }
+                    val resolvedUrl = anchor.absUrl("href").ifBlank {
+                        if (rawHref.startsWith("/")) origin + rawHref else normalizedUrl + rawHref
+                    }
+                    if (!resolvedUrl.startsWith(origin, ignoreCase = true)) continue
+                    val path = runCatching { URI(resolvedUrl).rawPath }.getOrDefault(rawHref)
+                    val decodedPath = normalizeDecodedPath(path)
+                    if (decodedPath == decodedCurrentPath || !decodedPath.startsWith(decodedCurrentPath)) {
+                        continue
+                    }
+                    val relative = decodedPath.removePrefix(decodedCurrentPath).trimEnd('/')
+                    if (relative.isEmpty() || relative.contains('/')) continue
+                    if (!seen.add(decodedPath.lowercase())) continue
+
+                    val isDir = resolvedUrl.endsWith("/")
+                    val cleanName = linkText.trimEnd('/').ifBlank { TitleParser.decodeName(rawHref) }
+                    entries += RemoteEntry(
+                        name = cleanName,
+                        fullUrl = resolvedUrl,
+                        path = path,
+                        isDirectory = isDir,
+                        modifiedMillis = 0L,
+                        sizeBytes = 0L
+                    )
+                }
+            }
             return entries
         }
     }

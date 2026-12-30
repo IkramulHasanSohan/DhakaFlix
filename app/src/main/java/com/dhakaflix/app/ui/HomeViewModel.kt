@@ -3,10 +3,10 @@ package com.dhakaflix.app.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import com.dhakaflix.app.data.DhakaFlixCatalog
 import com.dhakaflix.app.data.MediaRepository
 import com.dhakaflix.app.data.local.WatchHistoryEntity
 import com.dhakaflix.app.data.model.CategoryConfig
+import com.dhakaflix.app.data.model.FtpServerPreset
 import com.dhakaflix.app.data.model.MediaItem
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -32,9 +32,11 @@ data class HomeUiState(
 
 class HomeViewModel(private val repository: MediaRepository) : ViewModel() {
 
+    val activeFtpServer: StateFlow<FtpServerPreset> = repository.activeFtpServer
+
     private val _uiState = MutableStateFlow(
         HomeUiState(
-            rows = DhakaFlixCatalog.categories.take(8).map { CategoryRowState(config = it) },
+            rows = repository.activeCategories.value.take(8).map { CategoryRowState(config = it) },
             isRefreshing = true
         )
     )
@@ -53,8 +55,21 @@ class HomeViewModel(private val repository: MediaRepository) : ViewModel() {
 
     fun refresh() {
         viewModelScope.launch {
+            val server = repository.activeFtpServer.value
             _uiState.value = _uiState.value.copy(isRefreshing = true, networkWarning = null)
-            val featuredCategories = DhakaFlixCatalog.categories.take(8)
+
+            // If switched to a custom ISP FTP server, ensure categories are discovered via h5ai JSON API
+            val categories = if (!server.isDefaultDhakaFlix) {
+                runCatching { repository.discoverCategoriesForServer(server) }
+                    .getOrDefault(repository.activeCategories.value)
+            } else {
+                repository.activeCategories.value
+            }
+
+            val featuredCategories = categories.take(8)
+            _uiState.value = _uiState.value.copy(
+                rows = featuredCategories.map { CategoryRowState(config = it, isLoading = true) }
+            )
 
             val loadedRows = featuredCategories.map { cat ->
                 async {
@@ -78,7 +93,7 @@ class HomeViewModel(private val repository: MediaRepository) : ViewModel() {
             val allItems = loadedRows.flatMap { it.items }
             val hero = allItems.firstOrNull { it.backdropUrl != null } ?: allItems.firstOrNull()
             val warning = if (allItems.isEmpty()) {
-                "Could not reach DhakaFlix (172.16.50.x). Connect to your ISP Wi-Fi and tap Retry."
+                "Could not reach ${server.name} (${server.rootUrl}). Make sure this FTP server is supported by your ISP Wi-Fi and tap Retry."
             } else null
 
             _uiState.value = HomeUiState(

@@ -10,12 +10,15 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Movie
@@ -24,6 +27,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.*
@@ -173,6 +177,14 @@ private fun DhakaFlixRoot(repository: MediaRepository) {
                     onSaved = {
                         homeVm.refresh()
                         searchVm.refreshMetadataForCurrentResults()
+                    },
+                    onFtpSwitched = {
+                        selectedItem = null
+                        browseStack = emptyList()
+                        browseEntries = emptyList()
+                        homeVm.refresh()
+                        searchVm.onServerSwitched()
+                        searchVm.reindexCatalog()
                     }
                 )
             }
@@ -187,6 +199,7 @@ private fun HomeScreen(
 ) {
     val state by viewModel.uiState.collectAsState()
     val history by viewModel.continueWatching.collectAsState()
+    val activeServer by viewModel.activeFtpServer.collectAsState()
     val context = LocalContext.current
 
     LazyColumn(
@@ -201,13 +214,24 @@ private fun HomeScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(
-                    text = "DHAKAFLIX",
-                    color = NetflixRed,
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Black,
-                    letterSpacing = 2.sp
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "DHAKAFLIX",
+                        color = NetflixRed,
+                        fontSize = 24.sp,
+                        fontWeight = FontWeight.Black,
+                        letterSpacing = 2.sp
+                    )
+                    if (!activeServer.isDefaultDhakaFlix) {
+                        Text(
+                            text = "${activeServer.name} • ${activeServer.rootUrl}",
+                            color = TextSecondary,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
                 IconButton(onClick = { viewModel.refresh() }) {
                     Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = TextPrimary)
                 }
@@ -697,6 +721,9 @@ private fun BrowseScreen(
         goBack()
     }
 
+    val activeCategories by repository.activeCategories.collectAsState()
+    val activeServer by repository.activeFtpServer.collectAsState()
+
     Column(modifier = Modifier.fillMaxSize().background(DeepBlack)) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(12.dp),
@@ -708,7 +735,7 @@ private fun BrowseScreen(
                 }
             }
             Text(
-                text = stack.lastOrNull()?.first ?: "All DhakaFlix Libraries",
+                text = stack.lastOrNull()?.first ?: "All ${activeServer.name} Libraries",
                 color = TextPrimary,
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold,
@@ -723,7 +750,7 @@ private fun BrowseScreen(
             }
         } else if (stack.isEmpty()) {
             LazyColumn(contentPadding = PaddingValues(12.dp)) {
-                items(DhakaFlixCatalog.categories) { cat ->
+                items(activeCategories, key = { it.id }) { cat ->
                     ListItem(
                         headlineContent = { Text(cat.title, color = TextPrimary) },
                         supportingContent = { Text(cat.url, color = TextSecondary, fontSize = 11.sp, maxLines = 1) },
@@ -929,7 +956,7 @@ private fun SearchScreen(
                     )
                 )
             }
-            items(DhakaFlixCatalog.categories, key = { it.id }) { cat ->
+            items(viewModel.activeCategories.collectAsState().value, key = { it.id }) { cat ->
                 FilterChip(
                     selected = uiState.selectedCategoryId == cat.id,
                     onClick = { viewModel.onCategorySelected(cat.id) },
@@ -981,11 +1008,12 @@ private fun SearchScreen(
                 modifier = Modifier.fillMaxSize().padding(24.dp),
                 contentAlignment = Alignment.Center
             ) {
+                val activeServerName = viewModel.activeFtpServer.collectAsState().value.name
                 val emptyText = when {
                     indexProgress.isIndexing ->
-                        "Indexing DhakaFlix libraries — matching titles will appear here automatically..."
+                        "Indexing $activeServerName libraries — matching titles will appear here automatically..."
                     uiState.query.isBlank() && indexedCount == 0 ->
-                        "No catalog indexed yet. Connect to your ISP Wi-Fi and tap Re-index above."
+                        "No catalog indexed yet for $activeServerName. Connect to your ISP Wi-Fi and tap Re-index above."
                     else ->
                         "No matches found. Try a shorter keyword, switch filter to All, or tap Re-index."
                 }
@@ -1096,24 +1124,288 @@ private fun SearchResultCard(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsScreen(
     repository: MediaRepository,
     searchViewModel: SearchViewModel,
-    onSaved: () -> Unit
+    onSaved: () -> Unit,
+    onFtpSwitched: () -> Unit
 ) {
+    val scope = rememberCoroutineScope()
     var apiKey by remember { mutableStateOf(repository.settings.tmdbApiKey) }
     var savedBanner by remember { mutableStateOf(false) }
+
+    val activeServer by repository.activeFtpServer.collectAsState()
+    val activeCategories by repository.activeCategories.collectAsState()
     val indexProgress by searchViewModel.indexProgress.collectAsState()
     val indexedCount by searchViewModel.indexedCount.collectAsState()
 
-    Column(modifier = Modifier.fillMaxSize().background(DeepBlack).padding(16.dp)) {
+    val presets = DhakaFlixCatalog.ftpServerPresets
+    var selectedPresetId by remember(activeServer.id) { mutableStateOf(activeServer.id) }
+    var dropdownExpanded by remember { mutableStateOf(false) }
+    var showConfirmDialog by remember { mutableStateOf(false) }
+    var confirmedIspSupport by remember { mutableStateOf(false) }
+    var isSwitchingFtp by remember { mutableStateOf(false) }
+    var switchStatusMessage by remember { mutableStateOf<String?>(null) }
+
+    val selectedPreset = remember(selectedPresetId) {
+        DhakaFlixCatalog.findFtpPresetById(selectedPresetId)
+    }
+
+    if (showConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                if (!isSwitchingFtp) {
+                    showConfirmDialog = false
+                    confirmedIspSupport = false
+                }
+            },
+            containerColor = SurfaceDark,
+            titleContentColor = TextPrimary,
+            textContentColor = TextSecondary,
+            title = {
+                Text(
+                    text = "Switch FTP Server?",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Are you sure you want to switch to ${selectedPreset.name} (${selectedPreset.rootUrl})?",
+                        color = TextPrimary,
+                        fontSize = 14.sp
+                    )
+                    Text(
+                        text = "After switching, the app will query this server's h5ai JSON API to load its suggested categories, update Home screen previews, and recatalog your local search index.",
+                        color = TextSecondary,
+                        fontSize = 13.sp
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(CardDark)
+                            .clickable { confirmedIspSupport = !confirmedIspSupport }
+                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = confirmedIspSupport,
+                            onCheckedChange = { confirmedIspSupport = it },
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = NetflixRed,
+                                uncheckedColor = TextSecondary
+                            )
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "I confirm that I know ${selectedPreset.name} is supported by my ISP.",
+                            color = TextPrimary,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val targetId = selectedPreset.id
+                        showConfirmDialog = false
+                        confirmedIspSupport = false
+                        isSwitchingFtp = true
+                        switchStatusMessage = "Connecting to ${selectedPreset.name} via h5ai API & recataloging..."
+                        scope.launch {
+                            val result = runCatching { repository.switchFtpServer(targetId) }
+                            isSwitchingFtp = false
+                            result.fold(
+                                onSuccess = { (srv, catCount) ->
+                                    switchStatusMessage = "Switched to ${srv.name} ($catCount categories). Recataloging local search index..."
+                                    onFtpSwitched()
+                                },
+                                onFailure = { err ->
+                                    switchStatusMessage = "Switch failed: ${err.message ?: "Unable to reach server"}"
+                                }
+                            )
+                        }
+                    },
+                    enabled = confirmedIspSupport && !isSwitchingFtp,
+                    colors = ButtonDefaults.buttonColors(containerColor = NetflixRed)
+                ) {
+                    Text("Confirm & Switch")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showConfirmDialog = false
+                        confirmedIspSupport = false
+                    }
+                ) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            }
+        )
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(DeepBlack)
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp)
+    ) {
         Text("Settings", color = TextPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(18.dp))
+
+        // Switch FTP Server section
+        Card(
+            colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Default.Dns,
+                        contentDescription = null,
+                        tint = NetflixRed,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Switch FTP Server",
+                        color = TextPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "Switch to an FTP server supported by your ISP. DhakaFlix remains the default. The app fetches the chosen server's h5ai JSON API categories and recatalogs your local search index.",
+                    color = TextSecondary,
+                    fontSize = 12.sp
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "Active: ${activeServer.name} (${activeCategories.size} categories)",
+                    color = Color(0xFF4ADE80),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Spacer(Modifier.height(12.dp))
+
+                // Dropdown menu + Switch button right beside it
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ExposedDropdownMenuBox(
+                        expanded = dropdownExpanded,
+                        onExpandedChange = { if (!isSwitchingFtp) dropdownExpanded = !dropdownExpanded },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        OutlinedTextField(
+                            value = selectedPreset.name,
+                            onValueChange = {},
+                            readOnly = true,
+                            singleLine = true,
+                            label = { Text("ISP FTP Server", fontSize = 12.sp) },
+                            supportingText = {
+                                Text(
+                                    text = selectedPreset.rootUrl,
+                                    color = TextSecondary,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            trailingIcon = {
+                                ExposedDropdownMenuDefaults.TrailingIcon(expanded = dropdownExpanded)
+                            },
+                            modifier = Modifier
+                                .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled = !isSwitchingFtp)
+                                .fillMaxWidth()
+                        )
+                        ExposedDropdownMenu(
+                            expanded = dropdownExpanded,
+                            onDismissRequest = { dropdownExpanded = false },
+                            containerColor = CardDark
+                        ) {
+                            presets.forEach { preset ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(
+                                                text = if (preset.id == activeServer.id) "${preset.name} (Active)" else preset.name,
+                                                color = TextPrimary,
+                                                fontSize = 14.sp,
+                                                fontWeight = if (preset.id == selectedPresetId) FontWeight.SemiBold else FontWeight.Normal
+                                            )
+                                            Text(
+                                                text = preset.rootUrl,
+                                                color = TextSecondary,
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    },
+                                    onClick = {
+                                        selectedPresetId = preset.id
+                                        dropdownExpanded = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    Button(
+                        onClick = {
+                            confirmedIspSupport = false
+                            showConfirmDialog = true
+                        },
+                        enabled = !isSwitchingFtp,
+                        colors = ButtonDefaults.buttonColors(containerColor = NetflixRed),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
+                        modifier = Modifier.padding(bottom = 16.dp)
+                    ) {
+                        if (isSwitchingFtp) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.SwapHoriz,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("Switch")
+                        }
+                    }
+                }
+
+                switchStatusMessage?.let { msg ->
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = msg,
+                        color = if (msg.startsWith("Switch failed")) Color(0xFFF87171) else Color(0xFF4ADE80),
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(24.dp))
         Text("TMDB API Key (Optional)", color = TextPrimary, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(4.dp))
         Text(
-            "Add a free TMDB v3 API key from themoviedb.org to automatically load HD posters, backdrops, synopses, and ratings for DhakaFlix folders.",
+            "Add a free TMDB v3 API key from themoviedb.org to automatically load HD posters, backdrops, synopses, and ratings for your FTP folders.",
             color = TextSecondary,
             fontSize = 13.sp
         )
@@ -1146,9 +1438,9 @@ private fun SettingsScreen(
         Spacer(Modifier.height(4.dp))
         Text(
             text = if (indexProgress.isIndexing) {
-                "Indexing DhakaFlix libraries (${indexProgress.completedCategories}/${indexProgress.totalCategories}) • $indexedCount titles so far..."
+                "Indexing ${activeServer.name} libraries (${indexProgress.completedCategories}/${indexProgress.totalCategories}) • $indexedCount titles so far..."
             } else {
-                "$indexedCount titles indexed locally for instant thorough search across all DhakaFlix libraries and year folders."
+                "$indexedCount titles indexed locally for ${activeServer.name} for instant thorough search across all discovered categories."
             },
             color = TextSecondary,
             fontSize = 13.sp
@@ -1162,5 +1454,6 @@ private fun SettingsScreen(
             Spacer(Modifier.width(6.dp))
             Text(if (indexProgress.isIndexing) "Indexing..." else "Rebuild Full Search Index")
         }
+        Spacer(Modifier.height(20.dp))
     }
 }

@@ -125,6 +125,9 @@ interface CatalogDao {
 
     @Query("DELETE FROM catalog_items WHERE indexedAt < :cutoff")
     suspend fun deleteStaleBefore(cutoff: Long)
+
+    @Query("DELETE FROM catalog_items")
+    suspend fun clearAll()
 }
 
 @Database(

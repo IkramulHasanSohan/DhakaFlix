@@ -31,6 +31,8 @@ class SearchViewModel(private val repository: MediaRepository) : ViewModel() {
     val uiState: StateFlow<SearchUiState> = _uiState.asStateFlow()
 
     val indexProgress: StateFlow<IndexProgress> = repository.indexProgress
+    val activeCategories = repository.activeCategories
+    val activeFtpServer = repository.activeFtpServer
 
     val indexedCount: StateFlow<Int> = repository.observeCatalogCount().stateIn(
         viewModelScope,
@@ -71,6 +73,11 @@ class SearchViewModel(private val repository: MediaRepository) : ViewModel() {
     fun onCategorySelected(categoryId: String?) {
         _uiState.update { it.copy(selectedCategoryId = categoryId) }
         triggerSearch(_uiState.value.query, categoryId, debounceMs = 0L)
+    }
+
+    fun onServerSwitched() {
+        _uiState.update { it.copy(selectedCategoryId = null, results = emptyList()) }
+        triggerSearch(_uiState.value.query, null, debounceMs = 0L)
     }
 
     fun reindexCatalog() {

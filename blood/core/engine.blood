@@ -440,17 +440,94 @@ fn crawl_entries_recursive(
     }
 }
 
-/// Crawls all 13 DhakaFlix libraries plus extra media roots on the 4 storage nodes,
-/// saving every discovered title into SQLite (`bsqlite`).
-pub fn crawl_full_catalog(db_path: str, now_ms: i64) -> IndexSummary needs { http.Client, std.sys.Fs } {
+/// Discovers suggested top-level media categories from a chosen ISP FTP server via its
+/// h5ai JSON API (with automatic HTML fallback). For DhakaFlix default, returns the
+/// curated 13 DhakaFlix libraries directly.
+pub fn discover_server_categories(server: FtpServerPreset) -> Vec<CategoryConfig> needs { http.Client } {
+    if server.is_default_dhakaflix {
+        return catalog_categories()
+    }
+
+    let root_entries = list_directory(server.root_url)
+    let direct_dirs: Vec<RemoteEntry> = []
+    let mount_dirs: Vec<RemoteEntry> = []
+    for i in 0..root_entries.len() {
+        let e = root_entries[i]
+        if !e.is_directory { continue }
+        if is_non_media_folder(e.name) || is_season_folder(e.name) { continue }
+        if is_generic_mount_folder(e.name) {
+            mount_dirs.push(e.clone())
+        } else {
+            direct_dirs.push(e.clone())
+        }
+    }
+
+    let candidate_entries: Vec<RemoteEntry> = []
+    for i in 0..direct_dirs.len() {
+        candidate_entries.push(direct_dirs[i].clone())
+    }
+
+    // If root only exposes wrapper mount folders (e.g. Data/, FTP/, HDD1/), expand 1 level via h5ai API
+    if candidate_entries.len() < 3 && !mount_dirs.is_empty() {
+        let max_mounts: u64 = if mount_dirs.len() < 4 { mount_dirs.len() } else { 4 }
+        for m in 0..max_mounts {
+            let kids = list_directory(mount_dirs[m].full_url)
+            let expanded_any = false
+            for k in 0..kids.len() {
+                let c = kids[k]
+                if c.is_directory && !is_non_media_folder(c.name) && !is_season_folder(c.name) {
+                    candidate_entries.push(c.clone())
+                    expanded_any = true
+                }
+            }
+            if !expanded_any {
+                candidate_entries.push(mount_dirs[m].clone())
+            }
+        }
+    } else {
+        for m in 0..mount_dirs.len() {
+            candidate_entries.push(mount_dirs[m].clone())
+        }
+    }
+
+    let cats = build_categories_from_entries(server.id, candidate_entries.view_of())
+    if !cats.is_empty() {
+        return move cats
+    }
+
+    let norm_root = if server.root_url.ends_with("/") { server.root_url.clone() } else { "${server.root_url}/" }
+    [
+        CategoryConfig {
+            id: "ftp_${server.id}_root",
+            title: server.name.clone(),
+            url: norm_root,
+            media_type: .Other,
+            has_year_folders: true,
+        },
+    ]
+}
+
+/// Crawls all libraries of the chosen FTP server into local SQLite (`bsqlite`).
+/// When `clear_existing` is true (e.g. right after switching FTP servers), wipes the
+/// previous server's catalog before recataloging.
+pub fn crawl_catalog_for_server(
+    db_path: str,
+    server: FtpServerPreset,
+    categories: [CategoryConfig],
+    clear_existing: bool,
+    now_ms: i64,
+) -> IndexSummary needs { http.Client, std.sys.Fs } {
     try { init_database(db_path)? } catch { _ => {} }
+    if clear_existing {
+        try { db_clear_catalog(db_path)? } catch { _ => {} }
+    }
+
     let visited = Set.new<str>()
     let discovered: u64 = 0
     let scanned: u64 = 0
 
-    let cats = catalog_categories()
-    for i in 0..cats.len() {
-        let cat = cats[i]
+    for i in 0..categories.len() {
+        let cat = categories[i]
         let cat_norm = normalize_url_for_comparison(cat.url)
         if visited.insert(move cat_norm) {
             let entries = list_directory(cat.url)
@@ -475,8 +552,12 @@ pub fn crawl_full_catalog(db_path: str, now_ms: i64) -> IndexSummary needs { htt
         scanned += 1
     }
 
-    // Discover extra top-level media folders on the 4 storage roots
-    let roots = storage_roots()
+    // Discover extra top-level media folders on the active server's storage roots
+    let roots: Vec<str> = if server.is_default_dhakaflix {
+        storage_roots()
+    } else {
+        [server.root_url.clone()]
+    }
     for r in 0..roots.len() {
         let root_entries = list_directory(roots[r])
         for j in 0..root_entries.len() {
@@ -516,7 +597,7 @@ pub fn crawl_full_catalog(db_path: str, now_ms: i64) -> IndexSummary needs { htt
 
     let total = try { db_catalog_count(db_path)? } catch { _ => discovered }
     let err: Option<str> = if discovered == 0 && total == 0 {
-        .Some("Could not reach DhakaFlix (172.16.50.x). Connect to ISP Wi-Fi and tap Re-index.")
+        .Some("Could not reach ${server.name} (${server.root_url}). Verify your ISP supports this FTP server and tap Re-index.")
     } else if discovered == 0 {
         .Some("Server unreachable — showing cached catalog (${total} titles).")
     } else {
@@ -529,6 +610,14 @@ pub fn crawl_full_catalog(db_path: str, now_ms: i64) -> IndexSummary needs { htt
         categories_scanned: scanned,
         error: err,
     }
+}
+
+/// Crawls all 13 DhakaFlix libraries plus extra media roots on the 4 storage nodes,
+/// saving every discovered title into SQLite (`bsqlite`).
+pub fn crawl_full_catalog(db_path: str, now_ms: i64) -> IndexSummary needs { http.Client, std.sys.Fs } {
+    let default_server = find_ftp_preset_by_id(DEFAULT_FTP_SERVER_ID)
+    let cats = catalog_categories()
+    crawl_catalog_for_server(db_path, default_server, cats.view_of(), false, now_ms)
 }
 
 struct ScoredItem {
@@ -595,9 +684,11 @@ pub fn enrich_item_with_tmdb(
 }
 
 /// Multi-token, punctuation-insensitive, relevance-ranked search across the local
-/// SQLite catalog index, optionally merged with live h5ai server-side search hits.
-pub fn search_catalog_hybrid(
+/// SQLite catalog index for the active FTP server, optionally merged with live h5ai search hits.
+pub fn search_catalog_hybrid_for_server(
     db_path: str,
+    server: FtpServerPreset,
+    categories: [CategoryConfig],
     query: str,
     category_id: Option<str>,
     include_live_server: bool,
@@ -643,23 +734,28 @@ pub fn search_catalog_hybrid(
     }
 
     if include_live_server && norm_query.len() >= 3 {
-        let roots: Vec<str> = if category_id is .Some(cid) {
-            if find_category_by_id(cid) is .Some(cat) { [cat.url] } else { storage_roots() }
-        } else {
+        let default_roots: Vec<str> = if server.is_default_dhakaflix {
             storage_roots()
+        } else {
+            [server.root_url.clone()]
+        }
+        let roots: Vec<str> = if category_id is .Some(cid) {
+            if find_category_by_id_in(categories, cid) is .Some(cat) { [cat.url] } else { default_roots }
+        } else {
+            default_roots
         }
         let live_records: Vec<CatalogRecord> = []
         for r in 0..roots.len() {
             let hits = search_server(roots[r], query.trim())
             for h in 0..hits.len() {
                 let entry = hits[h]
-                let matched_cat = find_category_by_url(entry.full_url)
+                let matched_cat = find_category_by_url_in(categories, entry.full_url)
                 if category_id is .Some(cid) {
                     let ok = if matched_cat is .Some(mc) { mc.id == cid } else { false }
                     if !ok { continue }
                 }
                 let cat_id = if matched_cat is .Some(mc) { mc.id.clone() } else { "server" }
-                let cat_title = if matched_cat is .Some(mc) { mc.title.clone() } else { build_parent_breadcrumb(entry.full_url, "DhakaFlix") }
+                let cat_title = if matched_cat is .Some(mc) { mc.title.clone() } else { build_parent_breadcrumb(entry.full_url, server.name) }
                 let media_type = if matched_cat is .Some(mc) { mc.media_type } else { infer_media_type(cat_title) }
                 let parent_path = build_parent_breadcrumb(entry.full_url, cat_title)
                 let rec = entry_to_catalog_record(entry.clone(), cat_id, cat_title, media_type, parent_path, now_ms)
@@ -711,4 +807,17 @@ pub fn search_catalog_hybrid(
         out.push(hydrate_item_from_cache(db_path, scored[i].item.clone()))
     }
     move out
+}
+
+pub fn search_catalog_hybrid(
+    db_path: str,
+    query: str,
+    category_id: Option<str>,
+    include_live_server: bool,
+    limit: u64,
+    now_ms: i64,
+) -> Vec<MediaItem> needs { http.Client, std.sys.Fs } {
+    let default_server = find_ftp_preset_by_id(DEFAULT_FTP_SERVER_ID)
+    let cats = catalog_categories()
+    search_catalog_hybrid_for_server(db_path, default_server, cats.view_of(), query, category_id, include_live_server, limit, now_ms)
 }

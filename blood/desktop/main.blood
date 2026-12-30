@@ -25,6 +25,12 @@ pub enum Msg {
     TmdbKeyChanged(str)
     SaveSettings
     SelectPlayer(str)
+    FtpToggleDropdown
+    FtpSelectOption(str)
+    FtpRequestSwitch
+    FtpToggleIspConfirm(bool)
+    FtpCancelSwitch
+    FtpConfirmSwitch
 }
 
 pub struct CategoryRow {
@@ -40,6 +46,12 @@ pub struct BrowseLevel {
 
 pub struct AppState {
     pub db_path: str
+    pub active_ftp_id: str = "dhakaflix"
+    pub active_categories: Vec<dhakaflix_core.CategoryConfig> = []
+    pub selected_ftp_id: str = "dhakaflix"
+    pub ftp_dropdown_open: bool = false
+    pub pending_switch_ftp_id: Option<str> = .None
+    pub confirm_isp_supported: bool = false
     pub active_tab: Tab = .Home
     pub tab_back_stack: Vec<Tab> = []
     pub selected_item: Option<dhakaflix_core.MediaItem> = .None
@@ -173,11 +185,42 @@ pub fn launch_external_player(
     "Could not launch player — install IINA, VLC, or mpv."
 }
 
+fn load_cached_server_categories(db_path: str, server: dhakaflix_core.FtpServerPreset) -> Vec<dhakaflix_core.CategoryConfig> needs { std.sys.Fs } {
+    if server.is_default_dhakaflix {
+        return dhakaflix_core.catalog_categories()
+    }
+    let raw = try { dhakaflix_core.db_get_setting(db_path, "ftp_categories_${server.id}")? } catch { _ => "" }
+    if !raw.is_empty() {
+        let decoded: Vec<dhakaflix_core.CategoryConfig> = try {
+            std.json.decode<Vec<dhakaflix_core.CategoryConfig>>(raw)?
+        } catch { _ => [] }
+        if !decoded.is_empty() {
+            return move decoded
+        }
+    }
+    let norm_root = if server.root_url.ends_with("/") { server.root_url.clone() } else { "${server.root_url}/" }
+    [
+        dhakaflix_core.CategoryConfig {
+            id: "ftp_${server.id}_root",
+            title: server.name.clone(),
+            url: norm_root,
+            media_type: .Other,
+            has_year_folders: true,
+        },
+    ]
+}
+
 pub fn init_state(db_path: str) -> AppState needs { std.sys.Fs } {
     try { dhakaflix_core.init_database(db_path)? } catch { _ => {} }
     let api_key = try { dhakaflix_core.db_get_setting(db_path, "tmdb_api_key")? } catch { _ => "" }
     let player = try { dhakaflix_core.db_get_setting(db_path, "preferred_player")? } catch { _ => "" }
     let eff_player = if player.is_empty() { "auto" } else { player }
+    let saved_ftp = try { dhakaflix_core.db_get_setting(db_path, "active_ftp_id")? } catch { _ => "" }
+    let active_server = dhakaflix_core.find_ftp_preset_by_id(
+        if saved_ftp.is_empty() { dhakaflix_core.DEFAULT_FTP_SERVER_ID } else { saved_ftp }
+    )
+    let active_cats = load_cached_server_categories(db_path, active_server.clone())
+
     let count = try { dhakaflix_core.db_catalog_count(db_path)? } catch { _ => 0 }
     let history = try { dhakaflix_core.db_get_watch_history(db_path, 16)? } catch { _ => [] }
     let recent_recs = try { dhakaflix_core.db_recent_catalog(db_path, .None, 40)? } catch { _ => [] }
@@ -189,35 +232,48 @@ pub fn init_state(db_path: str) -> AppState needs { std.sys.Fs } {
         ))
     }
 
-    let cats = dhakaflix_core.catalog_categories()
     let rows: Vec<CategoryRow> = []
-    let max_home: u64 = if cats.len() < 8 { cats.len() } else { 8 }
+    let max_home: u64 = if active_cats.len() < 8 { active_cats.len() } else { 8 }
     for i in 0..max_home {
-        rows.push(CategoryRow { config: cats[i].clone(), items: [], error: .None })
+        rows.push(CategoryRow { config: active_cats[i].clone(), items: [], error: .None })
     }
 
     AppState {
         db_path: db_path.clone(),
+        active_ftp_id: active_server.id.clone(),
+        active_categories: move active_cats,
+        selected_ftp_id: active_server.id.clone(),
         home_rows: move rows,
         watch_history: move history,
         search_results: move initial_search,
         indexed_count: count,
-        index_status: if count > 0 { "${count} titles indexed locally" } else { "Tap Re-index to index all DhakaFlix libraries" },
+        index_status: if count > 0 { "${count} titles indexed locally" } else { "Tap Re-index to index all ${active_server.name} libraries" },
         tmdb_api_key: api_key,
         preferred_player: eff_player,
     }
 }
 
 pub fn refresh_home_state(mut s: AppState) needs { http.Client, std.sys.Fs } {
-    let cats = dhakaflix_core.catalog_categories()
-    let max_home: u64 = if cats.len() < 8 { cats.len() } else { 8 }
+    let active_server = dhakaflix_core.find_ftp_preset_by_id(s.active_ftp_id)
+    if !active_server.is_default_dhakaflix {
+        let discovered = dhakaflix_core.discover_server_categories(active_server.clone())
+        if !discovered.is_empty() {
+            let encoded = std.json.encode(discovered)
+            try { dhakaflix_core.db_set_setting(s.db_path, "ftp_categories_${active_server.id}", encoded)? } catch { _ => {} }
+            s.active_categories = move discovered
+        }
+    } else if s.active_categories.is_empty() {
+        s.active_categories = dhakaflix_core.catalog_categories()
+    }
+
+    let max_home: u64 = if s.active_categories.len() < 8 { s.active_categories.len() } else { 8 }
     let rows: Vec<CategoryRow> = []
     let hero: Option<dhakaflix_core.MediaItem> = .None
     let total_items: u64 = 0
     let ts = now_millis()
 
     for i in 0..max_home {
-        let cat = cats[i]
+        let cat = s.active_categories[i]
         let loaded = dhakaflix_core.load_category_preview(cat.clone(), 16)
         let enriched: Vec<dhakaflix_core.MediaItem> = []
         let records: Vec<dhakaflix_core.CatalogRecord> = []
@@ -262,7 +318,7 @@ pub fn refresh_home_state(mut s: AppState) needs { http.Client, std.sys.Fs } {
     s.indexed_count = try { dhakaflix_core.db_catalog_count(s.db_path)? } catch { _ => s.indexed_count }
     s.watch_history = try { dhakaflix_core.db_get_watch_history(s.db_path, 16)? } catch { _ => s.watch_history.clone() }
     s.network_warning = if total_items == 0 {
-        .Some("Could not reach DhakaFlix (172.16.50.x). Connect to your ISP Wi-Fi and click Refresh.")
+        .Some("Could not reach ${active_server.name} (${active_server.root_url}). Connect to your ISP Wi-Fi and click Refresh.")
     } else {
         .None
     }
@@ -320,8 +376,11 @@ pub fn on_message(
             navigate_to_tab(mut s, tab)
             if tab == .Search {
                 let ts = now_millis()
-                s.search_results = dhakaflix_core.search_catalog_hybrid(
+                let srv = dhakaflix_core.find_ftp_preset_by_id(s.active_ftp_id)
+                s.search_results = dhakaflix_core.search_catalog_hybrid_for_server(
                     s.db_path,
+                    srv,
+                    s.active_categories.view_of(),
                     s.search_query,
                     s.search_category_id.clone(),
                     false,
@@ -382,7 +441,7 @@ pub fn on_message(
             let fetched = dhakaflix_core.list_directory(url)
             // Opportunistically index browsed folders into SQLite catalog
             let ts = now_millis()
-            let matched = dhakaflix_core.find_category_by_url(url)
+            let matched = dhakaflix_core.find_category_by_url_in(s.active_categories.view_of(), url)
             let cat_id = if matched is .Some(m) { m.id.clone() } else { "browse" }
             let cat_title = if matched is .Some(m) { m.title.clone() } else { title.clone() }
             let media_type = if matched is .Some(m) { m.media_type } else { dhakaflix_core.infer_media_type(title) }
@@ -428,8 +487,11 @@ pub fn on_message(
         .SearchQueryChanged(q) => {
             s.search_query = q
             let ts = now_millis()
-            s.search_results = dhakaflix_core.search_catalog_hybrid(
+            let srv = dhakaflix_core.find_ftp_preset_by_id(s.active_ftp_id)
+            s.search_results = dhakaflix_core.search_catalog_hybrid_for_server(
                 s.db_path,
+                srv,
+                s.active_categories.view_of(),
                 s.search_query,
                 s.search_category_id.clone(),
                 false,
@@ -439,8 +501,11 @@ pub fn on_message(
         }
         .SearchSubmit => {
             let ts = now_millis()
-            s.search_results = dhakaflix_core.search_catalog_hybrid(
+            let srv = dhakaflix_core.find_ftp_preset_by_id(s.active_ftp_id)
+            s.search_results = dhakaflix_core.search_catalog_hybrid_for_server(
                 s.db_path,
+                srv,
+                s.active_categories.view_of(),
                 s.search_query,
                 s.search_category_id.clone(),
                 s.search_live_server,
@@ -455,8 +520,11 @@ pub fn on_message(
         .SearchSelectCategory(cid) => {
             s.search_category_id = move cid
             let ts = now_millis()
-            s.search_results = dhakaflix_core.search_catalog_hybrid(
+            let srv = dhakaflix_core.find_ftp_preset_by_id(s.active_ftp_id)
+            s.search_results = dhakaflix_core.search_catalog_hybrid_for_server(
                 s.db_path,
+                srv,
+                s.active_categories.view_of(),
                 s.search_query,
                 s.search_category_id.clone(),
                 false,
@@ -466,15 +534,24 @@ pub fn on_message(
         }
         .ReindexCatalog => {
             let ts = now_millis()
-            let summary = dhakaflix_core.crawl_full_catalog(s.db_path, ts)
+            let srv = dhakaflix_core.find_ftp_preset_by_id(s.active_ftp_id)
+            let summary = dhakaflix_core.crawl_catalog_for_server(
+                s.db_path,
+                srv.clone(),
+                s.active_categories.view_of(),
+                false,
+                ts,
+            )
             s.indexed_count = summary.total_indexed
             s.index_status = if summary.error is .Some(err) {
                 err
             } else {
                 "${summary.total_indexed} titles indexed across ${summary.categories_scanned} sources"
             }
-            s.search_results = dhakaflix_core.search_catalog_hybrid(
+            s.search_results = dhakaflix_core.search_catalog_hybrid_for_server(
                 s.db_path,
+                srv,
+                s.active_categories.view_of(),
                 s.search_query,
                 s.search_category_id.clone(),
                 false,
@@ -496,6 +573,84 @@ pub fn on_message(
             s.preferred_player = p.clone()
             try { dhakaflix_core.db_set_setting(s.db_path, "preferred_player", p)? } catch { _ => {} }
             s.status_banner = "Player set to ${s.preferred_player}"
+        }
+        .FtpToggleDropdown => {
+            s.ftp_dropdown_open = !s.ftp_dropdown_open
+        }
+        .FtpSelectOption(id) => {
+            s.selected_ftp_id = id
+            s.ftp_dropdown_open = false
+        }
+        .FtpRequestSwitch => {
+            s.ftp_dropdown_open = false
+            s.confirm_isp_supported = false
+            s.pending_switch_ftp_id = .Some(s.selected_ftp_id.clone())
+        }
+        .FtpToggleIspConfirm(checked) => {
+            s.confirm_isp_supported = checked
+        }
+        .FtpCancelSwitch => {
+            s.pending_switch_ftp_id = .None
+            s.confirm_isp_supported = false
+        }
+        .FtpConfirmSwitch => {
+            if !s.confirm_isp_supported {
+                s.status_banner = "Please confirm that your ISP supports this FTP server first"
+                return
+            }
+            let target_id = if s.pending_switch_ftp_id is .Some(tid) { tid.clone() } else { s.selected_ftp_id.clone() }
+            let target = dhakaflix_core.find_ftp_preset_by_id(target_id)
+            s.pending_switch_ftp_id = .None
+            s.confirm_isp_supported = false
+
+            // 1. Discover categories via h5ai JSON API for the newly chosen FTP server
+            let discovered = dhakaflix_core.discover_server_categories(target.clone())
+            s.active_ftp_id = target.id.clone()
+            s.selected_ftp_id = target.id.clone()
+            s.active_categories = move discovered
+
+            try {
+                dhakaflix_core.db_set_setting(s.db_path, "active_ftp_id", target.id)?
+                if !target.is_default_dhakaflix {
+                    let encoded = std.json.encode(s.active_categories)
+                    dhakaflix_core.db_set_setting(s.db_path, "ftp_categories_${target.id}", encoded)?
+                }
+            } catch { _ => {} }
+
+            // 2. Reset Browse & Search filter state, wipe old index, and recatalog locally
+            s.browse_stack.clear()
+            s.browse_entries.clear()
+            s.search_category_id = .None
+            s.selected_item = .None
+
+            let ts = now_millis()
+            let summary = dhakaflix_core.crawl_catalog_for_server(
+                s.db_path,
+                target.clone(),
+                s.active_categories.view_of(),
+                true,
+                ts,
+            )
+            s.indexed_count = summary.total_indexed
+            s.index_status = if summary.error is .Some(err) {
+                err
+            } else {
+                "${summary.total_indexed} titles recataloged for ${target.name}"
+            }
+
+            // 3. Refresh Home previews using the chosen server's discovered categories
+            refresh_home_state(mut s)
+            s.search_results = dhakaflix_core.search_catalog_hybrid_for_server(
+                s.db_path,
+                target.clone(),
+                s.active_categories.view_of(),
+                s.search_query,
+                .None,
+                false,
+                80,
+                ts,
+            )
+            s.status_banner = "Switched to ${target.name} (${s.active_categories.len()} categories)"
         }
     }
 }
@@ -538,11 +693,15 @@ fn draw_topbar(s: AppState, mut v: ui.View<Msg>) {
     })
 
     let show_back = s.selected_item.is_some() || s.active_tab != .Home
+    let active_srv = dhakaflix_core.find_ftp_preset_by_id(s.active_ftp_id)
     v.row("topbar", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: bar_st }) { mut v =>
         if show_back {
             draw_pill_button(mut v, "nav_back", "← Back", false, .GoBack)
         }
         v.text("brand", "DHAKAFLIX", brand_st)
+        if !active_srv.is_default_dhakaflix {
+            v.text("brand_srv", "•  ${active_srv.name}", muted_st)
+        }
         v.space()
         draw_pill_button(mut v, "tab_home", "Home", s.selected_item.is_none() && s.active_tab == .Home, .SelectTab(.Home))
         draw_pill_button(mut v, "tab_browse", "Browse", s.selected_item.is_none() && s.active_tab == .Browse, .SelectTab(.Browse))
@@ -811,8 +970,9 @@ fn draw_browse(s: AppState, mut v: ui.View<Msg>) {
                     draw_pill_button(mut v, "b_up", "← Up", false, .BrowseBack)
                     draw_pill_button(mut v, "b_root", "All Libraries", false, .BrowseRoot)
                 }
+                let active_srv = dhakaflix_core.find_ftp_preset_by_id(s.active_ftp_id)
                 let heading = if s.browse_stack.is_empty() {
-                    "All DhakaFlix Libraries"
+                    "All ${active_srv.name} Libraries"
                 } else {
                     s.browse_stack[s.browse_stack.len() - 1].title.clone()
                 }
@@ -820,9 +980,8 @@ fn draw_browse(s: AppState, mut v: ui.View<Msg>) {
             }
 
             if s.browse_stack.is_empty() {
-                let cats = dhakaflix_core.catalog_categories()
-                for i in 0..cats.len() {
-                    let c = cats[i]
+                for i in 0..s.active_categories.len() {
+                    let c = s.active_categories[i]
                     v.row("bcat_${i}", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: row_st }) { mut v =>
                         v.col("bcat_l_${i}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                             v.text("bcat_t_${i}", "📁  ${c.title}", title_st)
@@ -915,9 +1074,8 @@ fn draw_search(s: AppState, mut v: ui.View<Msg>) {
         v.scroll("chips_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 42.0 } }) { mut v =>
             v.row("chips_row", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 draw_pill_button(mut v, "chip_all", "All", s.search_category_id.is_none(), .SearchSelectCategory(.None))
-                let cats = dhakaflix_core.catalog_categories()
-                for i in 0..cats.len() {
-                    let c = cats[i]
+                for i in 0..s.active_categories.len() {
+                    let c = s.active_categories[i]
                     let is_sel = if s.search_category_id is .Some(cid) { cid == c.id } else { false }
                     draw_pill_button(mut v, "chip_${i}", c.title, is_sel, .SearchSelectCategory(.Some(c.id.clone())))
                 }
@@ -927,7 +1085,8 @@ fn draw_search(s: AppState, mut v: ui.View<Msg>) {
         v.scroll("search_results_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.col("search_results_col", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                 if s.search_results.is_empty() {
-                    v.text("s_empty", "No matching titles yet. Click 'Re-index All' while on your ISP Wi-Fi to crawl all 13 DhakaFlix libraries.", muted_st)
+                    let active_srv = dhakaflix_core.find_ftp_preset_by_id(s.active_ftp_id)
+                    v.text("s_empty", "No matching titles yet. Click 'Re-index All' while on your ISP Wi-Fi to crawl ${active_srv.name}.", muted_st)
                 } else {
                     for i in 0..s.search_results.len() {
                         let it = s.search_results[i]
@@ -960,6 +1119,38 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
         radius: 12.0,
         pad: ui.Insets.all(20.0),
     })
+    let confirm_card_st = v.style(ui.Style {
+        bg: .Some(c_card()),
+        border_w: 1.5,
+        border: .Some(c_red()),
+        radius: 10.0,
+        pad: ui.Insets.all(16.0),
+    })
+    let dropdown_btn_st = v.style(ui.Style {
+        bg: .Some(c_card()),
+        hover_bg: .Some(c_card_hover()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        color: .Some(c_text()),
+        radius: 8.0,
+        pad: ui.Insets.xy(14.0, 10.0),
+    })
+    let menu_item_st = v.style(ui.Style {
+        bg: .Some(c_card()),
+        hover_bg: .Some(c_card_hover()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        radius: 8.0,
+        pad: ui.Insets.xy(14.0, 10.0),
+    })
+    let menu_item_sel_st = v.style(ui.Style {
+        bg: .Some(c_card_hover()),
+        hover_bg: .Some(c_card_hover()),
+        border_w: 1.5,
+        border: .Some(c_red()),
+        radius: 8.0,
+        pad: ui.Insets.xy(14.0, 10.0),
+    })
     let field_st = v.style(ui.Style {
         bg: .Some(c_card()),
         border_w: 1.0,
@@ -972,13 +1163,86 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
         color: .Some(c_text()),
         font: ui.Font.sized(18.0, ui.FACE_BOLD),
     })
+    let sub_st = v.style(ui.Style {
+        color: .Some(c_text()),
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD),
+    })
     let muted_st = v.style(ui.Style {
         color: .Some(c_muted()),
         font: ui.Font.sized(13.0, ui.FACE_REGULAR),
     })
+    let green_st = v.style(ui.Style {
+        color: .Some(c_green()),
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+    })
+    let red_st = v.style(ui.Style {
+        color: .Some(c_red()),
+        font: ui.Font.sized(14.0, ui.FACE_BOLD),
+    })
+
+    let active_srv = dhakaflix_core.find_ftp_preset_by_id(s.active_ftp_id)
+    let selected_srv = dhakaflix_core.find_ftp_preset_by_id(s.selected_ftp_id)
+    let presets = dhakaflix_core.ftp_server_presets()
 
     v.scroll("settings_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(20.0) }) { mut v =>
         v.col("settings_col", ui.Box { w: .Fill, h: .Hug, gap: 18.0 }) { mut v =>
+            // Switch FTP Server section
+            v.col("ftp_card", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+                v.text("ftp_hdr", "Switch FTP Server", hdr_st)
+                v.text("ftp_desc", "Choose an ISP-supported FTP server from the dropdown and click Switch. The app will fetch its categories via the h5ai JSON API, recatalog your local search index, and update Home previews.", muted_st)
+                v.text("ftp_active", "Active: ${active_srv.name} (${active_srv.root_url}) • ${s.active_categories.len()} categories", green_st)
+
+                // Dropdown + Switch button right beside it
+                v.row("ftp_select_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    let arrow = if s.ftp_dropdown_open { "▲" } else { "▼" }
+                    v.row("ftp_dropdown_btn", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: dropdown_btn_st }) { mut v =>
+                        v.text("ftp_sel_lbl", "${selected_srv.name}  —  ${selected_srv.root_url}", sub_st)
+                        v.text("ftp_sel_arr", arrow, muted_st)
+                        v.on_click(.FtpToggleDropdown)
+                    }
+                    draw_pill_button(mut v, "ftp_switch_btn", "Switch", true, .FtpRequestSwitch)
+                }
+
+                // Expandable dropdown list of all FTP presets
+                if s.ftp_dropdown_open {
+                    v.col("ftp_menu_list", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        for i in 0..presets.len() {
+                            let p = presets[i]
+                            let is_sel = p.id == s.selected_ftp_id
+                            let item_st = if is_sel { menu_item_sel_st } else { menu_item_st }
+                            let badge = if p.id == s.active_ftp_id { " (Active)" } else { "" }
+                            v.col("ftp_opt_${i}", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: item_st }) { mut v =>
+                                v.text("ftp_opt_n_${i}", "${p.name}${badge}", sub_st)
+                                v.text("ftp_opt_u_${i}", p.root_url, muted_st)
+                                v.on_click(.FtpSelectOption(p.id.clone()))
+                            }
+                        }
+                    }
+                }
+
+                // Confirmation prompt asking user to verify intent & ISP support
+                if s.pending_switch_ftp_id is .Some(pid) {
+                    let target = dhakaflix_core.find_ftp_preset_by_id(pid)
+                    v.col("ftp_confirm_box", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: confirm_card_st }) { mut v =>
+                        v.text("ftp_cf_hdr", "Confirm Switch to ${target.name}?", red_st)
+                        v.text("ftp_cf_msg", "Are you sure you want to switch to ${target.name} (${target.root_url})? Please confirm that you know this FTP server is supported by your ISP. Switching will fetch categories via the h5ai JSON API, wipe & recatalog your local search index, and update Home previews.", muted_st)
+                        let chk_lbl = if s.confirm_isp_supported {
+                            "☑  I confirm that ${target.name} is supported by my ISP"
+                        } else {
+                            "☐  I confirm that ${target.name} is supported by my ISP"
+                        }
+                        v.row("ftp_cf_chk", ui.Box { w: .Fill, h: .Hug, align: .Center, style: dropdown_btn_st }) { mut v =>
+                            v.text("ftp_cf_chk_t", chk_lbl, sub_st)
+                            v.on_click(.FtpToggleIspConfirm(!s.confirm_isp_supported))
+                        }
+                        v.row("ftp_cf_btns", ui.Box { w: .Hug, h: .Hug, gap: 10.0 }) { mut v =>
+                            draw_pill_button(mut v, "ftp_cf_ok", "Confirm & Switch", s.confirm_isp_supported, .FtpConfirmSwitch)
+                            draw_pill_button(mut v, "ftp_cf_cancel", "Cancel", false, .FtpCancelSwitch)
+                        }
+                    }
+                }
+            }
+
             v.col("tmdb_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
                 v.text("tmdb_hdr", "TMDB v3 API Key (Optional)", hdr_st)
                 v.text("tmdb_desc", "Paste a free TMDB v3 API key from themoviedb.org to enrich titles with synopses, ratings, and posters (cached in local SQLite).", muted_st)
@@ -1006,7 +1270,7 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
 
             v.col("idx_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
                 v.text("idx_hdr", "Full Search Catalog Index (Blood bsqlite)", hdr_st)
-                v.text("idx_desc", "${s.indexed_count} titles indexed locally • DB: ${s.db_path}", muted_st)
+                v.text("idx_desc", "${s.indexed_count} titles indexed locally for ${active_srv.name} • DB: ${s.db_path}", muted_st)
                 draw_pill_button(mut v, "settings_reindex", "Rebuild Full Search Index", false, .ReindexCatalog)
             }
         }

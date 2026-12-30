@@ -259,7 +259,78 @@ pub fn parse_h5ai_html(html_text: str, origin: str, normalized_url: str, raw_pat
             size_bytes: 0,
         })
     }
+
+    // Tertiary fallback: generic Apache/Nginx <a href="..."> directory index (no <tr> rows)
+    if out.is_empty() {
+        let seen = Set.new<str>()
+        let ap: u64 = 0
+        while ap < lower.len() {
+            let a_start = lower.find_from("<a", ap) catch { _ => break }
+            let a_tag_end = lower.find_from(">", a_start) catch { _ => break }
+            let a_close = lower.find_from("</a>", a_tag_end) catch { _ => break }
+            ap = a_close + 4
+
+            let a_open = html_text[a_start..a_tag_end + 1].clone()
+            let .Some(raw_href_untrimmed) = extract_attr(a_open, "href") else { continue }
+            let raw_href = raw_href_untrimmed.trim()
+            let link_text = strip_html_tags(html_text[a_tag_end + 1..a_close].clone())
+
+            if raw_href.is_empty() ||
+                raw_href == ".." ||
+                raw_href == "../" ||
+                raw_href == "/" ||
+                raw_href.starts_with("?") ||
+                raw_href.starts_with("#") ||
+                raw_href.starts_with("javascript:") ||
+                raw_href.starts_with("mailto:") ||
+                std.text.eq_ignore_ascii_case(link_text, "Parent Directory") ||
+                raw_href.starts_with("http://browsehappy") ||
+                raw_href.contains("larsjung.de") ||
+                raw_href.contains("/_h5ai/") {
+                continue
+            }
+
+            let resolved_url = if raw_href.starts_with("http://") || raw_href.starts_with("https://") {
+                if !std.text.ascii_lower_str(resolved_url_origin_or_self(raw_href)).starts_with(std.text.ascii_lower_str(origin)) {
+                    continue
+                }
+                raw_href.clone()
+            } else if raw_href.starts_with("/") {
+                "${origin}${raw_href}"
+            } else {
+                "${normalized_url}${raw_href}"
+            }
+
+            let path = url_raw_path(resolved_url)
+            let decoded_path = normalize_decoded_path(path)
+            if decoded_path == decoded_current || !decoded_path.starts_with(decoded_current) {
+                continue
+            }
+            let rel = trim_trailing_slashes(decoded_path[decoded_current.len()..decoded_path.len()].clone())
+            if rel.is_empty() || rel.contains("/") { continue }
+
+            let key = std.text.ascii_lower_str(decoded_path)
+            if !seen.insert(move key) { continue }
+
+            let is_dir = resolved_url.ends_with("/")
+            let clean_text = trim_trailing_slashes(link_text)
+            let final_name = if clean_text.is_empty() { decode_name(raw_href) } else { clean_text }
+            out.push(RemoteEntry {
+                name: final_name,
+                full_url: resolved_url,
+                path,
+                is_directory: is_dir,
+                modified_millis: 0,
+                size_bytes: 0,
+            })
+        }
+    }
     move out
+}
+
+fn resolved_url_origin_or_self(u: str) -> str {
+    let o = url_origin(u)
+    if o.is_empty() { u.clone() } else { o }
 }
 
 pub fn list_directory(directory_url: str) -> Vec<RemoteEntry> needs { http.Client } {

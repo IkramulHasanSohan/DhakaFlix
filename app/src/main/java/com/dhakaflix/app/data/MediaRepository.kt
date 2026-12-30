@@ -5,6 +5,7 @@ import com.dhakaflix.app.data.local.CatalogItemEntity
 import com.dhakaflix.app.data.local.MetadataCacheEntity
 import com.dhakaflix.app.data.local.WatchHistoryEntity
 import com.dhakaflix.app.data.model.CategoryConfig
+import com.dhakaflix.app.data.model.FtpServerPreset
 import com.dhakaflix.app.data.model.IndexProgress
 import com.dhakaflix.app.data.model.MediaItem
 import com.dhakaflix.app.data.model.MediaType
@@ -24,6 +25,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -36,9 +39,127 @@ class MediaRepository(
     private val indexMutex = Mutex()
     private val crawlSemaphore = Semaphore(6)
     private val tmdbSemaphore = Semaphore(4)
+    private val json = Json { ignoreUnknownKeys = true }
+
+    private val _activeFtpServer = MutableStateFlow(
+        DhakaFlixCatalog.findFtpPresetById(settings.activeFtpServerId)
+    )
+    val activeFtpServer: StateFlow<FtpServerPreset> = _activeFtpServer.asStateFlow()
+
+    private val _activeCategories = MutableStateFlow(
+        loadCachedCategories(_activeFtpServer.value)
+    )
+    val activeCategories: StateFlow<List<CategoryConfig>> = _activeCategories.asStateFlow()
 
     private val _indexProgress = MutableStateFlow(IndexProgress())
     val indexProgress: StateFlow<IndexProgress> = _indexProgress.asStateFlow()
+
+    private fun loadCachedCategories(server: FtpServerPreset): List<CategoryConfig> {
+        if (server.isDefaultDhakaFlix) return DhakaFlixCatalog.categories
+        val raw = settings.getCachedCategoriesJson(server.id)
+        if (raw.isNotBlank()) {
+            val decoded = runCatching { json.decodeFromString<List<CategoryConfig>>(raw) }.getOrNull()
+            if (!decoded.isNullOrEmpty()) return decoded
+        }
+        val normRoot = if (server.rootUrl.endsWith("/")) server.rootUrl else "${server.rootUrl}/"
+        return listOf(
+            CategoryConfig(
+                id = "ftp_${server.id}_root",
+                title = server.name,
+                url = normRoot,
+                mediaType = MediaType.OTHER,
+                hasYearFolders = true
+            )
+        )
+    }
+
+    /**
+     * Fetches the root directory of a chosen ISP FTP server via the h5ai JSON API
+     * (with HTML fallback), discovers its suggested media categories, and caches them locally.
+     */
+    suspend fun discoverCategoriesForServer(server: FtpServerPreset): List<CategoryConfig> =
+        withContext(Dispatchers.IO) {
+            if (server.isDefaultDhakaFlix) {
+                if (_activeFtpServer.value.id == server.id) {
+                    _activeCategories.value = DhakaFlixCatalog.categories
+                }
+                return@withContext DhakaFlixCatalog.categories
+            }
+
+            val rootEntries = runCatching { h5aiClient.listDirectory(server.rootUrl) }.getOrDefault(emptyList())
+            val directDirs = mutableListOf<RemoteEntry>()
+            val mountDirs = mutableListOf<RemoteEntry>()
+            for (entry in rootEntries) {
+                if (!entry.isDirectory) continue
+                if (TitleParser.isNonMediaFolder(entry.name) || TitleParser.isSeasonFolder(entry.name)) continue
+                if (DhakaFlixCatalog.isGenericMountFolder(entry.name)) {
+                    mountDirs += entry
+                } else {
+                    directDirs += entry
+                }
+            }
+
+            val candidateEntries = mutableListOf<RemoteEntry>()
+            candidateEntries += directDirs
+            if (candidateEntries.size < 3 && mountDirs.isNotEmpty()) {
+                for (mount in mountDirs.take(4)) {
+                    val kids = runCatching { h5aiClient.listDirectory(mount.fullUrl) }.getOrDefault(emptyList())
+                    val validKids = kids.filter {
+                        it.isDirectory && !TitleParser.isNonMediaFolder(it.name) && !TitleParser.isSeasonFolder(it.name)
+                    }
+                    if (validKids.isNotEmpty()) {
+                        candidateEntries += validKids
+                    } else {
+                        candidateEntries += mount
+                    }
+                }
+            } else {
+                candidateEntries += mountDirs
+            }
+
+            val discovered = DhakaFlixCatalog.buildCategoriesFromEntries(server.id, candidateEntries)
+            val result = if (discovered.isNotEmpty()) {
+                runCatching {
+                    settings.setCachedCategoriesJson(server.id, json.encodeToString(discovered))
+                }
+                discovered
+            } else {
+                loadCachedCategories(server)
+            }
+
+            if (_activeFtpServer.value.id == server.id) {
+                _activeCategories.value = result
+            }
+            result
+        }
+
+    /**
+     * Switches the active ISP FTP server after user confirmation:
+     * 1. Discovers suggested categories via the server's h5ai JSON API.
+     * 2. Persists the chosen server and its categories locally.
+     * 3. Clears the previous server's local search catalog.
+     * 4. Re-indexes (recatalogs) the new FTP server locally.
+     */
+    suspend fun switchFtpServer(serverId: String): Pair<FtpServerPreset, Int> = withContext(Dispatchers.IO) {
+        val target = DhakaFlixCatalog.findFtpPresetById(serverId)
+        val categories = discoverCategoriesForServer(target)
+
+        settings.activeFtpServerId = target.id
+        _activeFtpServer.value = target
+        _activeCategories.value = categories
+
+        // Clear previous server's local search index before recataloging
+        runCatching { db.catalogDao().clearAll() }
+        _indexProgress.value = IndexProgress(
+            isIndexing = true,
+            completedCategories = 0,
+            totalCategories = categories.size,
+            currentLabel = "Recataloging ${target.name}...",
+            indexedCount = 0
+        )
+
+        target to categories.size
+    }
 
     fun observeCatalogCount(): Flow<Int> = db.catalogDao().observeCount()
 
@@ -257,7 +378,7 @@ class MediaRepository(
         entries: List<RemoteEntry>
     ) = withContext(Dispatchers.IO) {
         if (entries.isEmpty()) return@withContext
-        val matchedCat = DhakaFlixCatalog.findCategoryByUrl(parentUrl)
+        val matchedCat = DhakaFlixCatalog.findCategoryByUrlIn(_activeCategories.value, parentUrl)
         val catId = matchedCat?.id ?: "browse"
         val catTitle = matchedCat?.title ?: parentTitle
         val mediaType = matchedCat?.mediaType ?: DhakaFlixCatalog.inferMediaType(parentTitle)
@@ -292,12 +413,24 @@ class MediaRepository(
     }
 
     /**
-     * Crawls all DhakaFlix libraries (all 13 mapped categories plus any additional media roots on
-     * the storage nodes) across year, A-Z, and sub-category folders, saving every title to Room.
+     * Crawls all libraries of the active FTP server across year, A-Z, and sub-category folders,
+     * saving every discovered title to Room.
      */
     suspend fun ensureCatalogIndexed(force: Boolean = false) = withContext(Dispatchers.IO) {
-        if (!indexMutex.tryLock()) return@withContext
+        if (force) {
+            indexMutex.lock()
+        } else if (!indexMutex.tryLock()) {
+            return@withContext
+        }
         try {
+            val server = _activeFtpServer.value
+            val categories = _activeCategories.value
+            val roots = if (server.isDefaultDhakaFlix) {
+                DhakaFlixCatalog.storageRoots
+            } else {
+                listOf(server.rootUrl)
+            }
+
             val existingCount = db.catalogDao().count()
             val lastIndexed = db.catalogDao().lastIndexedAt() ?: 0L
             val now = System.currentTimeMillis()
@@ -306,8 +439,8 @@ class MediaRepository(
             if (!force && existingCount > 0 && cacheAgeMs < INDEX_TTL_MS) {
                 _indexProgress.value = IndexProgress(
                     isIndexing = false,
-                    completedCategories = DhakaFlixCatalog.categories.size,
-                    totalCategories = DhakaFlixCatalog.categories.size,
+                    completedCategories = categories.size,
+                    totalCategories = categories.size,
                     indexedCount = existingCount,
                     lastIndexedAt = lastIndexed
                 )
@@ -318,20 +451,20 @@ class MediaRepository(
             val visited = Collections.synchronizedSet(mutableSetOf<String>())
             val completedCount = AtomicInteger(0)
             val discoveredCount = AtomicInteger(0)
-            val totalKnown = DhakaFlixCatalog.categories.size + DhakaFlixCatalog.storageRoots.size
+            val totalKnown = categories.size + roots.size
 
             _indexProgress.value = IndexProgress(
                 isIndexing = true,
                 completedCategories = 0,
                 totalCategories = totalKnown,
-                currentLabel = "Scanning DhakaFlix libraries...",
+                currentLabel = "Scanning ${server.name} libraries...",
                 indexedCount = existingCount,
                 lastIndexedAt = lastIndexed
             )
 
-            // Phase 1: Crawl all 13 mapped categories deeply across year/alphabet/sub-category buckets
+            // Phase 1: Crawl all mapped/discovered categories deeply across year/alphabet/sub-category buckets
             coroutineScope {
-                DhakaFlixCatalog.categories.map { category ->
+                categories.map { category ->
                     async {
                         runCatching {
                             crawlDirectory(
@@ -358,9 +491,9 @@ class MediaRepository(
                 }.awaitAll()
             }
 
-            // Phase 2: Discover any extra top-level media libraries on the 4 storage node roots
+            // Phase 2: Discover any extra top-level media libraries on the active server's storage roots
             coroutineScope {
-                DhakaFlixCatalog.storageRoots.map { rootUrl ->
+                roots.map { rootUrl ->
                     async {
                         runCatching {
                             val rootEntries = crawlSemaphore.withPermit {
@@ -395,7 +528,7 @@ class MediaRepository(
                         val liveTotal = db.catalogDao().count()
                         _indexProgress.value = _indexProgress.value.copy(
                             completedCategories = done,
-                            currentLabel = TitleParser.decodeName(rootUrl),
+                            currentLabel = TitleParser.decodeName(rootUrl).ifBlank { server.name },
                             indexedCount = liveTotal
                         )
                     }
@@ -410,7 +543,7 @@ class MediaRepository(
             val finalCount = db.catalogDao().count()
             val finalLastIndexed = db.catalogDao().lastIndexedAt() ?: lastIndexed
             val errorMsg = if (finalDiscovered == 0 && finalCount == 0) {
-                "Could not reach DhakaFlix servers (172.16.50.x). Connect to your ISP Wi-Fi and tap Re-index."
+                "Could not reach ${server.name} (${server.rootUrl}). Verify your ISP supports this FTP server and tap Re-index."
             } else if (finalDiscovered == 0) {
                 "Server unreachable — showing cached catalog ($finalCount titles)."
             } else {
@@ -634,11 +767,15 @@ class MediaRepository(
         val normQuery = TitleParser.normalizeForSearch(query)
         if (normQuery.length < 3) return@withContext emptyList()
 
-        val selectedCategory = categoryId?.let { DhakaFlixCatalog.findCategoryById(it) }
+        val server = _activeFtpServer.value
+        val categories = _activeCategories.value
+        val selectedCategory = categoryId?.let { DhakaFlixCatalog.findCategoryByIdIn(categories, it) }
         val targetRoots = if (selectedCategory != null) {
             listOf(selectedCategory.url)
-        } else {
+        } else if (server.isDefaultDhakaFlix) {
             DhakaFlixCatalog.storageRoots
+        } else {
+            listOf(server.rootUrl)
         }
 
         val rawHits = coroutineScope {
@@ -654,11 +791,11 @@ class MediaRepository(
             val normUrl = TitleParser.normalizeUrlForComparison(entry.fullUrl)
             if (deduped.containsKey(normUrl)) continue
 
-            val matchedCat = selectedCategory ?: DhakaFlixCatalog.findCategoryByUrl(entry.fullUrl)
+            val matchedCat = selectedCategory ?: DhakaFlixCatalog.findCategoryByUrlIn(categories, entry.fullUrl)
             if (categoryId != null && matchedCat?.id != categoryId) continue
 
             val catId = matchedCat?.id ?: "server"
-            val catTitle = matchedCat?.title ?: TitleParser.buildParentBreadcrumb(entry.fullUrl, "DhakaFlix")
+            val catTitle = matchedCat?.title ?: TitleParser.buildParentBreadcrumb(entry.fullUrl, server.name)
             val mediaType = matchedCat?.mediaType ?: DhakaFlixCatalog.inferMediaType(catTitle)
             val parentPath = TitleParser.buildParentBreadcrumb(entry.fullUrl, catTitle)
 

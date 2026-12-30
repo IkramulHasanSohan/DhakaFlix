@@ -160,6 +160,12 @@ pub fn db_delete_stale_catalog(db_path: str, cutoff_ms: i64) needs { std.sys.Fs 
     let _ = db.exec_params("DELETE FROM catalog_items WHERE indexed_at < ?1", params.view_of())?
 }
 
+pub fn db_clear_catalog(db_path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("DELETE FROM catalog_items")?
+}
+
 pub fn db_catalog_count(db_path: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(db_path)?
     defer bsqlite.Database.close(move db)

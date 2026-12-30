@@ -69,8 +69,10 @@ test "desktop UI draws Home, Browse, Search, Detail, and Settings headlessly wit
         // Draw Search
         s.active_tab = .Search
         let _ = w.step_with(s, mut sh, text, draw)
-        // Draw Settings
+        // Draw Settings (with dropdown open and confirmation dialog visible)
         s.active_tab = .Settings
+        s.ftp_dropdown_open = true
+        s.pending_switch_ftp_id = .Some("ctgmovies")
         let _ = w.step_with(s, mut sh, text, draw)
         // Draw Detail
         s.selected_item = .Some(dhakaflix_core.MediaItem {
@@ -87,5 +89,46 @@ test "desktop UI draws Home, Browse, Search, Detail, and Settings headlessly wit
             parent_path: "Hindi Movies › (2026)",
         })
         let _ = w.step_with(s, mut sh, text, draw)
+    }
+}
+
+test "desktop Switch FTP requires ISP confirmation, then discovers categories via h5ai JSON and recatalogs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("dhakaflix_ftp_ui_")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let db_path = std.path.join(dir.path(), "dhakaflix.db")
+        let s = init_state(db_path)
+        assert s.active_ftp_id == "dhakaflix"
+        assert s.active_categories.len() == 13
+
+        provide { http.Client.Stub(.empty()) } {
+            let root_json = "{\"items\":[{\"href\":\"/\"},{\"href\":\"/Bangla%20Movies/\",\"time\":1740000000000},{\"href\":\"/Korean%20Drama/\",\"time\":1740000000000}]}"
+            let bangla_json = "{\"items\":[{\"href\":\"/Bangla%20Movies/Toofan%20(2024)%201080p/\",\"time\":1740100000000}]}"
+            let kdrama_json = "{\"items\":[{\"href\":\"/Korean%20Drama/Squid%20Game%20(2021)/\",\"time\":1740200000000}]}"
+            http.ClientStubCtrl.on_post("/", 200, root_json)
+            http.ClientStubCtrl.on_post("/Bangla%20Movies/", 200, bangla_json)
+            http.ClientStubCtrl.on_post("/Korean%20Drama/", 200, kdrama_json)
+
+            let cmds = ui.Cmds.new<Msg>()
+            on_message(mut s, .FtpSelectOption("ctgfun"), mut cmds)
+            on_message(mut s, .FtpRequestSwitch, mut cmds)
+            assert s.pending_switch_ftp_id == .Some("ctgfun")
+
+            // Must refuse to switch until ISP support confirmation is checked
+            on_message(mut s, .FtpConfirmSwitch, mut cmds)
+            assert s.active_ftp_id == "dhakaflix"
+
+            // Confirm ISP support and switch
+            on_message(mut s, .FtpToggleIspConfirm(true), mut cmds)
+            on_message(mut s, .FtpConfirmSwitch, mut cmds)
+
+            assert s.active_ftp_id == "ctgfun"
+            assert s.active_categories.len() == 2
+            assert s.active_categories[0].title == "Bangla Movies"
+            assert s.active_categories[1].title == "Korean Drama"
+            assert s.home_rows.len() == 2
+            assert s.home_rows[0].config.title == "Bangla Movies"
+            assert s.indexed_count == 2
+        }
     }
 }

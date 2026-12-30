@@ -107,8 +107,60 @@ pub fn catalog_categories() -> Vec<CategoryConfig> {
     ]
 }
 
-pub fn find_category_by_id(id: str) -> Option<CategoryConfig> {
-    let cats = catalog_categories()
+pub const DEFAULT_FTP_SERVER_ID: str = "dhakaflix"
+
+pub fn ftp_server_presets() -> Vec<FtpServerPreset> {
+    [
+        FtpServerPreset {
+            id: "dhakaflix",
+            name: "DhakaFlix (Default)",
+            root_url: "http://172.16.50.4/",
+            is_default_dhakaflix: true,
+        },
+        FtpServerPreset {
+            id: "ctgmovies",
+            name: "CTG Movies",
+            root_url: "https://mobile.ctgmovies.com/",
+            is_default_dhakaflix: false,
+        },
+        FtpServerPreset {
+            id: "ctgfun",
+            name: "CTG Fun",
+            root_url: "https://media.ctgfun.com/",
+            is_default_dhakaflix: false,
+        },
+        FtpServerPreset {
+            id: "isp_30_data",
+            name: "ISP FTP (30.30.30.130/data)",
+            root_url: "http://30.30.30.130/data/",
+            is_default_dhakaflix: false,
+        },
+        FtpServerPreset {
+            id: "isp_172_22",
+            name: "ISP FTP (172.22.22.100)",
+            root_url: "http://172.22.22.100/",
+            is_default_dhakaflix: false,
+        },
+        FtpServerPreset {
+            id: "mazeda",
+            name: "Mazeda Networks FTP",
+            root_url: "http://ftpweb.mazedanetworks.net/",
+            is_default_dhakaflix: false,
+        },
+    ]
+}
+
+pub fn find_ftp_preset_by_id(id: str) -> FtpServerPreset {
+    let presets = ftp_server_presets()
+    for i in 0..presets.len() {
+        if presets[i].id == id {
+            return presets[i].clone()
+        }
+    }
+    presets[0].clone()
+}
+
+pub fn find_category_by_id_in(cats: [CategoryConfig], id: str) -> Option<CategoryConfig> {
     for i in 0..cats.len() {
         if cats[i].id == id {
             return .Some(cats[i].clone())
@@ -117,9 +169,8 @@ pub fn find_category_by_id(id: str) -> Option<CategoryConfig> {
     .None
 }
 
-pub fn find_category_by_url(url: str) -> Option<CategoryConfig> {
+pub fn find_category_by_url_in(cats: [CategoryConfig], url: str) -> Option<CategoryConfig> {
     let decoded_url = std.text.ascii_lower_str(normalize_url_for_comparison(url))
-    let cats = catalog_categories()
     let best: Option<CategoryConfig> = .None
     let best_len: u64 = 0
     for i in 0..cats.len() {
@@ -130,6 +181,16 @@ pub fn find_category_by_url(url: str) -> Option<CategoryConfig> {
         }
     }
     move best
+}
+
+pub fn find_category_by_id(id: str) -> Option<CategoryConfig> {
+    let cats = catalog_categories()
+    find_category_by_id_in(cats.view_of(), id)
+}
+
+pub fn find_category_by_url(url: str) -> Option<CategoryConfig> {
+    let cats = catalog_categories()
+    find_category_by_url_in(cats.view_of(), url)
 }
 
 pub fn infer_media_type(folder_name: str) -> MediaType {
@@ -143,4 +204,50 @@ pub fn infer_media_type(folder_name: str) -> MediaType {
         return .Movie
     }
     .Other
+}
+
+pub fn is_generic_mount_folder(name: str) -> bool {
+    let norm = normalize_for_search(name)
+    if norm.is_empty() { return false }
+    norm == "data" || norm == "ftp" || norm == "media" || norm == "files" ||
+        norm == "public" || norm == "share" || norm == "server" || norm == "vod" ||
+        norm == "bdix" || norm == "content" || norm == "all" || norm == "video" ||
+        norm == "videos" || norm.starts_with("hdd") || norm.starts_with("disk") ||
+        norm.starts_with("drive") || norm.starts_with("ftp ") || norm.starts_with("ftp") && norm.len() <= 6
+}
+
+pub fn build_categories_from_entries(server_id: str, entries: [RemoteEntry]) -> Vec<CategoryConfig> {
+    let out: Vec<CategoryConfig> = []
+    let seen_urls = Set.new<str>()
+    let seen_ids = Set.new<str>()
+
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if !e.is_directory { continue }
+        if is_non_media_folder(e.name) || is_season_folder(e.name) { continue }
+
+        let norm_url = if e.full_url.ends_with("/") { e.full_url.clone() } else { "${e.full_url}/" }
+        let url_key = std.text.ascii_lower_str(normalize_url_for_comparison(norm_url))
+        if !seen_urls.insert(move url_key) { continue }
+
+        let raw_slug = normalize_for_search(e.name).replace(" ", "_")
+        let base_slug = if raw_slug.is_empty() { "cat_${i}" } else { raw_slug }
+        let cat_id = "ftp_${server_id}_${base_slug}"
+        if !seen_ids.insert(cat_id.clone()) {
+            cat_id = "${cat_id}_${i}"
+            let _ = seen_ids.insert(cat_id.clone())
+        }
+
+        let mt = infer_media_type(e.name)
+        let has_years = mt != .Series
+        out.push(CategoryConfig {
+            id: cat_id,
+            title: e.name.clone(),
+            url: norm_url,
+            media_type: mt,
+            has_year_folders: has_years,
+        })
+        if out.len() >= 24 { break }
+    }
+    move out
 }

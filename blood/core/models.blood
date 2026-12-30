@@ -33,6 +33,14 @@ pub struct CategoryConfig {
 }
 
 @derive(std.Json, std.Eq)
+pub struct FtpServerPreset {
+    pub id: str
+    pub name: str
+    pub root_url: str
+    pub is_default_dhakaflix: bool = false
+}
+
+@derive(std.Json, std.Eq)
 pub struct RemoteEntry {
     pub name: str
     pub full_url: str

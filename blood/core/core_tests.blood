@@ -233,3 +233,70 @@ test "bsqlite catalog, watch history, settings, and ranked hybrid search work en
     }
     }
 }
+
+test "FTP server presets include DhakaFlix default and all 5 ISP FTP servers, discover categories via h5ai JSON, and recatalog cleanly" {
+    let presets = ftp_server_presets()
+    assert presets.len() == 6
+    assert presets[0].id == "dhakaflix" && presets[0].is_default_dhakaflix
+    assert presets[1].root_url == "https://mobile.ctgmovies.com/"
+    assert presets[2].root_url == "https://media.ctgfun.com/"
+    assert presets[3].root_url == "http://30.30.30.130/data/"
+    assert presets[4].root_url == "http://172.22.22.100/"
+    assert presets[5].root_url == "http://ftpweb.mazedanetworks.net/"
+
+    // Generic Apache/Nginx anchor fallback when #fallback table is absent
+    let apache_html = "<html><body><pre><a href=\"../\">Parent Directory</a>\n<a href=\"English%20Movies/\">English Movies/</a>\n<a href=\"?C=N;O=D\">Name</a>\n<a href=\"TV%20Series/\">TV Series/</a></pre></body></html>"
+    let parsed_apache = parse_h5ai_html(apache_html, "http://172.22.22.100", "http://172.22.22.100/", "/")
+    assert parsed_apache.len() == 2
+    assert parsed_apache[0].name == "English Movies"
+    assert parsed_apache[1].name == "TV Series"
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("dhakaflix_switch_")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let db_path = std.path.join(dir.path(), "dhakaflix.db")
+        init_database(db_path)?
+
+        // Seed an old DhakaFlix catalog entry that MUST be cleared on server switch
+        let old_rec = entry_to_catalog_record(
+            RemoteEntry { name: "Old DhakaFlix Movie (2020)", full_url: "http://172.16.50.14/DHAKA-FLIX-14/old/", path: "/old/", is_directory: true, modified_millis: 1000 },
+            "english_1080p",
+            "English Movies (1080p)",
+            .Movie,
+            "English Movies (1080p)",
+            5000,
+        )
+        db_upsert_catalog(db_path, [old_rec])?
+        assert db_catalog_count(db_path)? == 1
+
+        provide { http.Client.Stub(.empty()) } {
+            let root_json = "{\"items\":[{\"href\":\"/\"},{\"href\":\"/Hollywood%20Movies/\",\"time\":1740000000000},{\"href\":\"/Web%20Series/\",\"time\":1740000000000},{\"href\":\"/Software/\",\"time\":1740000000000}]}"
+            let movies_json = "{\"items\":[{\"href\":\"/Hollywood%20Movies/Dune%20Part%20Two%20(2024)%201080p/\",\"time\":1740100000000}]}"
+            let series_json = "{\"items\":[{\"href\":\"/Web%20Series/Shogun%20(2024)/\",\"time\":1740200000000}]}"
+
+            http.ClientStubCtrl.on_post("/", 200, root_json)
+            http.ClientStubCtrl.on_post("/Hollywood%20Movies/", 200, movies_json)
+            http.ClientStubCtrl.on_post("/Web%20Series/", 200, series_json)
+
+            let ctg = find_ftp_preset_by_id("ctgmovies")
+            let discovered_cats = discover_server_categories(ctg)
+            assert discovered_cats.len() == 2
+            assert discovered_cats[0].title == "Hollywood Movies"
+            assert discovered_cats[0].media_type == .Movie
+            assert discovered_cats[1].title == "Web Series"
+            assert discovered_cats[1].media_type == .Series
+
+            let summary = crawl_catalog_for_server(db_path, ctg, discovered_cats.view_of(), true, 20000)
+            assert summary.total_indexed == 2
+
+            // Old DhakaFlix entry was cleared; new CTG Movies entries are searchable
+            let old_hits = search_catalog_hybrid_for_server(db_path, ctg, discovered_cats.view_of(), "Old DhakaFlix", .None, false, 20, 20000)
+            assert old_hits.is_empty()
+
+            let new_hits = search_catalog_hybrid_for_server(db_path, ctg, discovered_cats.view_of(), "dune", .None, false, 20, 20000)
+            assert new_hits.len() == 1
+            assert new_hits[0].title == "Dune Part Two"
+        }
+    }
+}
+

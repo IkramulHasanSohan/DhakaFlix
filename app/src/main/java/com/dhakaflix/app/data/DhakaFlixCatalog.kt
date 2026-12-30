@@ -1,6 +1,7 @@
 package com.dhakaflix.app.data
 
 import com.dhakaflix.app.data.model.CategoryConfig
+import com.dhakaflix.app.data.model.FtpServerPreset
 import com.dhakaflix.app.data.model.MediaType
 
 /**
@@ -111,18 +112,68 @@ object DhakaFlixCatalog {
         "http://172.16.50.7/DHAKA-FLIX-7/"
     )
 
-    fun findCategoryById(id: String): CategoryConfig? =
-        categories.firstOrNull { it.id == id }
+    const val DEFAULT_FTP_SERVER_ID = "dhakaflix"
 
-    fun findCategoryByUrl(url: String): CategoryConfig? {
+    val ftpServerPresets: List<FtpServerPreset> = listOf(
+        FtpServerPreset(
+            id = "dhakaflix",
+            name = "DhakaFlix (Default)",
+            rootUrl = "http://172.16.50.4/",
+            isDefaultDhakaFlix = true
+        ),
+        FtpServerPreset(
+            id = "ctgmovies",
+            name = "CTG Movies",
+            rootUrl = "https://mobile.ctgmovies.com/",
+            isDefaultDhakaFlix = false
+        ),
+        FtpServerPreset(
+            id = "ctgfun",
+            name = "CTG Fun",
+            rootUrl = "https://media.ctgfun.com/",
+            isDefaultDhakaFlix = false
+        ),
+        FtpServerPreset(
+            id = "isp_30_data",
+            name = "ISP FTP (30.30.30.130/data)",
+            rootUrl = "http://30.30.30.130/data/",
+            isDefaultDhakaFlix = false
+        ),
+        FtpServerPreset(
+            id = "isp_172_22",
+            name = "ISP FTP (172.22.22.100)",
+            rootUrl = "http://172.22.22.100/",
+            isDefaultDhakaFlix = false
+        ),
+        FtpServerPreset(
+            id = "mazeda",
+            name = "Mazeda Networks FTP",
+            rootUrl = "http://ftpweb.mazedanetworks.net/",
+            isDefaultDhakaFlix = false
+        )
+    )
+
+    fun findFtpPresetById(id: String): FtpServerPreset =
+        ftpServerPresets.firstOrNull { it.id == id } ?: ftpServerPresets.first()
+
+    fun findCategoryByIdIn(cats: List<CategoryConfig>, id: String): CategoryConfig? =
+        cats.firstOrNull { it.id == id }
+
+    fun findCategoryByUrlIn(cats: List<CategoryConfig>, url: String): CategoryConfig? {
         val decodedUrl = TitleParser.normalizeUrlForComparison(url)
-        return categories
+        return cats
             .sortedByDescending { it.url.length }
             .firstOrNull { cat ->
                 val catNorm = TitleParser.normalizeUrlForComparison(cat.url)
                 decodedUrl.startsWith(catNorm, ignoreCase = true)
             }
     }
+
+    fun findCategoryById(id: String): CategoryConfig? =
+        findCategoryByIdIn(categories, id)
+
+    fun findCategoryByUrl(url: String): CategoryConfig? =
+        findCategoryByUrlIn(categories, url)
 
     fun inferMediaType(folderName: String): MediaType {
         val lower = folderName.lowercase()
@@ -133,5 +184,53 @@ object DhakaFlixCatalog {
                 lower.contains("cinema") || lower.contains("dubbed") -> MediaType.MOVIE
             else -> MediaType.OTHER
         }
+    }
+
+    fun isGenericMountFolder(name: String): Boolean {
+        val norm = TitleParser.normalizeForSearch(name)
+        if (norm.isBlank()) return false
+        return norm in setOf(
+            "data", "ftp", "media", "files", "public", "share", "server",
+            "vod", "bdix", "content", "all", "video", "videos"
+        ) || norm.startsWith("hdd") || norm.startsWith("disk") ||
+            norm.startsWith("drive") || norm.startsWith("ftp ") ||
+            (norm.startsWith("ftp") && norm.length <= 6)
+    }
+
+    fun buildCategoriesFromEntries(
+        serverId: String,
+        entries: List<com.dhakaflix.app.data.model.RemoteEntry>
+    ): List<CategoryConfig> {
+        val out = mutableListOf<CategoryConfig>()
+        val seenUrls = HashSet<String>()
+        val seenIds = HashSet<String>()
+
+        for ((idx, entry) in entries.withIndex()) {
+            if (!entry.isDirectory) continue
+            if (TitleParser.isNonMediaFolder(entry.name) || TitleParser.isSeasonFolder(entry.name)) continue
+
+            val normUrl = if (entry.fullUrl.endsWith("/")) entry.fullUrl else "${entry.fullUrl}/"
+            val urlKey = TitleParser.normalizeUrlForComparison(normUrl).lowercase()
+            if (!seenUrls.add(urlKey)) continue
+
+            val rawSlug = TitleParser.normalizeForSearch(entry.name).replace(" ", "_")
+            val baseSlug = rawSlug.ifBlank { "cat_$idx" }
+            var catId = "ftp_${serverId}_$baseSlug"
+            if (!seenIds.add(catId)) {
+                catId = "${catId}_$idx"
+                seenIds.add(catId)
+            }
+
+            val mediaType = inferMediaType(entry.name)
+            out += CategoryConfig(
+                id = catId,
+                title = entry.name,
+                url = normUrl,
+                mediaType = mediaType,
+                hasYearFolders = mediaType != MediaType.SERIES
+            )
+            if (out.size >= 24) break
+        }
+        return out
     }
 }

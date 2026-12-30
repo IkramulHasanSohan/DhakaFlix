@@ -122,6 +122,14 @@ pub fn ffi_catalog_json(mut out: [u8]) -> u64 {
     write_out(encoded, mut out)
 }
 
+/// Returns the JSON array of all selectable ISP FTP server presets (with DhakaFlix default).
+@export("dhakaflix_ftp_presets_json")
+pub fn ffi_ftp_presets_json(mut out: [u8]) -> u64 {
+    let presets = dhakaflix_core.ftp_server_presets()
+    let encoded = std.json.encode(presets)
+    write_out(encoded, mut out)
+}
+
 /// Normalizes text for DhakaFlix search matching (lowercased, punctuation stripped).
 @export("dhakaflix_normalize_search")
 pub fn ffi_normalize_search(input: [u8], mut out: [u8]) -> u64 {
