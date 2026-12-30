@@ -1,0 +1,4 @@
+namespace dhakaflix_core
+
+/// Current DhakaFlix application version. Release workflows stamp this from the Git tag.
+pub const APP_VERSION: str = "2.1.0"

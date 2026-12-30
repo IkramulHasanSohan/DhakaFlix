@@ -20,6 +20,7 @@ Grab the latest release for your platform from [GitHub Releases](https://github.
 - **Thorough Full-Library Search**: Crawls all 13 DhakaFlix libraries into local SQLite (`bsqlite` on desktop / Room on Android), combines cached catalog + live `h5ai` server search, and ranks by multi-token & compact title relevance.
 - **TMDB Metadata Enrichment**: Optional free TMDB v3 API key in **Settings** for HD posters, backdrops, synopses, and ratings.
 - **Switch ISP FTP Server (Settings)**: Keeps DhakaFlix as default and lets users switch (with ISP-support confirmation) to other BDIX/ISP FTP servers (`CTG Movies`, `CTG Fun`, `30.30.30.130/data`, `172.22.22.100`, `Mazeda Networks`), dynamically discovering their `h5ai` JSON API categories, updating Home previews, and recataloging the local search index.
+- **In-App Updates on Wi-Fi**: Automatically checks GitHub Releases when connected to a Wi-Fi network and prompts the user to download the latest update directly inside the app (with in-place APK install handoff on Android and in-app archive download + reveal on macOS/Windows).
 - **Consistent Navigation & Icon**: Back / Esc steps back through Detail, Browse folders, and tab history back to Home; unified minimal monoline icon across Android (vector XML), macOS (`.icns`), and Windows (`.ico`).
 
 ## Building Locally (Blood `0.0.28`)

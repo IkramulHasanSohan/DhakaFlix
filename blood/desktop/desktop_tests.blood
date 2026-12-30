@@ -132,3 +132,79 @@ test "desktop Switch FTP requires ISP confirmation, then discovers categories vi
         }
     }
 }
+
+test "desktop Wi-Fi parsers detect macOS, Windows, and Linux Wi-Fi status accurately" {
+    let hw_ports = "Hardware Port: Ethernet\nDevice: en5\n\nHardware Port: Wi-Fi\nDevice: en0\nEthernet Address: aa:bb:cc:dd:ee:ff\n"
+    assert parse_wifi_device_macos(hw_ports) == "en0"
+    assert parse_wifi_active_macos("en0: flags=8863<UP,BROADCAST>\n\tinet 192.168.1.5 netmask 0xffffff00\n\tstatus: active\n")
+    assert !parse_wifi_active_macos("en0: flags=8863<UP,BROADCAST>\n\tstatus: inactive\n")
+
+    assert parse_wifi_connected_windows("Name : Wi-Fi\nState : connected\nSSID : HomeWifi\n")
+    assert !parse_wifi_connected_windows("Name : Wi-Fi\nState : disconnected\n")
+
+    assert parse_wifi_connected_linux("ethernet:unavailable\nwifi:connected\n")
+    assert !parse_wifi_connected_linux("ethernet:connected\nwifi:disconnected\n")
+}
+
+test "desktop updater only prompts when connected to Wi-Fi, downloads update in-app, and renders banner headlessly" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("dhakaflix_upd_ui_")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let db_path = std.path.join(dir.path(), "dhakaflix.db")
+        let dl_dir = std.path.join(dir.path(), "downloads")
+        let s = init_state(db_path)
+
+        let release_json = r#"{
+            "tag_name": "v2.2.0",
+            "name": "DhakaFlix v2.2.0",
+            "html_url": "https://github.com/IkramulHasanSohan/DhakaFlix/releases/tag/v2.2.0",
+            "body": "Wi-Fi gated in-app updates.",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {"name": "DhakaFlix-v2.2.0-macos-arm64.zip", "browser_download_url": "https://example.test/DhakaFlix-v2.2.0-macos-arm64.zip", "size": 3922917},
+                {"name": "DhakaFlix-v2.2.0-windows-x64.zip", "browser_download_url": "https://example.test/DhakaFlix-v2.2.0-windows-x64.zip", "size": 4315134}
+            ]
+        }"#
+
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/repos/IkramulHasanSohan/DhakaFlix/releases/latest", 200, release_json)
+            http.ClientStubCtrl.on_get("/DhakaFlix-v2.2.0-macos-arm64.zip", 200, "PK\x03\x04DESKTOPUPDATE")
+
+            // 1. Not on Wi-Fi -> must NOT prompt or fetch
+            check_for_update_with_wifi(mut s, false, "2.1.0", .MacOsArm64, false)
+            assert !s.update_prompt_visible
+            assert s.available_update.is_none()
+
+            // 2. Connected to Wi-Fi -> checks GitHub Releases and shows in-app update prompt
+            check_for_update_with_wifi(mut s, true, "2.1.0", .MacOsArm64, false)
+            assert s.update_prompt_visible
+            assert s.available_update is .Some(_)
+
+            // Render headlessly with update prompt banner visible
+            let w = ui.Scene.open<Msg>(128, 1180.0, 760.0)
+            w.prefer(.Instant)
+            let sh = ui.Window.headless(.Dark)
+            let text = ui.OutlineText {}
+            let _ = w.step_with(s, mut sh, text, draw)
+
+            // 3. Refuses download if Wi-Fi dropped
+            download_available_update_to_dir(mut s, false, dl_dir)
+            assert s.update_download_path.is_none()
+            assert s.update_error.is_some()
+
+            // 4. Downloads update archive inside the app when on Wi-Fi
+            download_available_update_to_dir(mut s, true, dl_dir)
+            assert s.update_error.is_none()
+            assert s.update_download_path is .Some(_)
+            let .Some(saved_path) = s.update_download_path.clone() else { return }
+            let saved = std.sys.Fs.read_text(saved_path)?
+            assert saved.contains("DESKTOPUPDATE")
+
+            // Render headlessly with downloaded state + Settings tab
+            s.active_tab = .Settings
+            let _ = w.step_with(s, mut sh, text, draw)
+        }
+    }
+}
+

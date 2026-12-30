@@ -300,3 +300,69 @@ test "FTP server presets include DhakaFlix default and all 5 ISP FTP servers, di
     }
 }
 
+test "updater compares semver, selects platform assets, checks GitHub Releases, and downloads updates" {
+    assert is_newer_version("v2.2.0", "2.1.0")
+    assert is_newer_version("v2.10.0", "v2.2.0")
+    assert is_newer_version("v3.0.0", "2.9.9")
+    assert is_newer_version("2.2.0", "2.2.0-rc1")
+    assert !is_newer_version("v2.1.0", "2.1.0")
+    assert !is_newer_version("v2.0.9", "2.1.0")
+    assert !is_newer_version("2.2.0-beta1", "2.2.0")
+
+    assert format_size_mb(15_142_286) == "14.4 MB"
+    assert format_size_mb(3_922_917) == "3.7 MB"
+
+    let release_json = r#"{
+        "tag_name": "v2.2.0",
+        "name": "DhakaFlix v2.2.0",
+        "html_url": "https://github.com/IkramulHasanSohan/DhakaFlix/releases/tag/v2.2.0",
+        "body": "In-app Wi-Fi update prompt and installer.",
+        "draft": false,
+        "prerelease": false,
+        "assets": [
+            {"name": "DhakaFlix-v2.2.0.apk.sha256", "browser_download_url": "https://example.test/apk.sha256", "size": 87},
+            {"name": "DhakaFlix-v2.2.0.apk", "browser_download_url": "https://example.test/DhakaFlix-v2.2.0.apk", "size": 15142286},
+            {"name": "DhakaFlix-v2.2.0-macos-arm64.zip.sha256", "browser_download_url": "https://example.test/mac.sha256", "size": 99},
+            {"name": "DhakaFlix-v2.2.0-macos-arm64.zip", "browser_download_url": "https://example.test/DhakaFlix-v2.2.0-macos-arm64.zip", "size": 3922917},
+            {"name": "DhakaFlix-v2.2.0-windows-x64.zip", "browser_download_url": "https://example.test/DhakaFlix-v2.2.0-windows-x64.zip", "size": 4315134}
+        ]
+    }"#
+
+    let mac_upd = parse_github_release_update(release_json, "2.1.0", .MacOsArm64)
+    assert mac_upd is .Some(u) && u.tag_name == "v2.2.0" && u.asset_name == "DhakaFlix-v2.2.0-macos-arm64.zip"
+
+    let win_upd = parse_github_release_update(release_json, "2.1.0", .WindowsX64)
+    assert win_upd is .Some(u) && u.asset_name == "DhakaFlix-v2.2.0-windows-x64.zip"
+
+    let apk_upd = parse_github_release_update(release_json, "2.1.0", .Android)
+    assert apk_upd is .Some(u) && u.asset_name == "DhakaFlix-v2.2.0.apk"
+
+    // Same version returns None
+    assert parse_github_release_update(release_json, "2.2.0", .MacOsArm64).is_none()
+
+    // Draft release is ignored
+    let draft_json = r#"{"tag_name":"v9.0.0","draft":true,"prerelease":false,"assets":[{"name":"DhakaFlix-v9.0.0.apk","browser_download_url":"https://example.test/a.apk","size":100}]}"#
+    assert parse_github_release_update(draft_json, "2.1.0", .Android).is_none()
+
+    // End-to-end check + download with stubbed HTTP client
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("dhakaflix_upd_")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let dest = std.path.join(dir.path(), "DhakaFlix-v2.2.0-macos-arm64.zip")
+
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/repos/IkramulHasanSohan/DhakaFlix/releases/latest", 200, release_json)
+            http.ClientStubCtrl.on_get("/DhakaFlix-v2.2.0-macos-arm64.zip", 200, "PK\x03\x04FAKEZIPDATA")
+
+            let found = check_for_update("2.1.0", .MacOsArm64)
+            assert found is .Some(_)
+            let .Some(u) = found else { return }
+            let written = download_update_to_file(u.download_url, dest)
+            assert written is .Some(n) && n > 0
+            let saved = std.sys.Fs.read_text(dest)?
+            assert saved.contains("FAKEZIPDATA")
+        }
+    }
+}
+
+

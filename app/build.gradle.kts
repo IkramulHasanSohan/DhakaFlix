@@ -14,8 +14,8 @@ android {
         applicationId = "com.dhakaflix.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = System.getenv("APP_VERSION_CODE")?.toIntOrNull() ?: 1
-        versionName = System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "2.0.0"
+        versionCode = System.getenv("APP_VERSION_CODE")?.toIntOrNull() ?: 20100
+        versionName = System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "2.1.0"
 
         if (file("src/main/jniLibs/arm64-v8a/libdhakaflix_blood.so").exists()) {
             externalNativeBuild {

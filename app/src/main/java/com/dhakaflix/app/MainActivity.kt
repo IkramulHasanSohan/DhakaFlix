@@ -19,6 +19,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Movie
@@ -28,8 +29,11 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.VideoFile
+import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -54,6 +58,8 @@ import com.dhakaflix.app.data.model.MediaItem
 import com.dhakaflix.app.data.model.MediaType
 import com.dhakaflix.app.data.model.PlayableFile
 import com.dhakaflix.app.data.model.RemoteEntry
+import com.dhakaflix.app.data.update.AppUpdater
+import com.dhakaflix.app.data.update.UpdateUiState
 import com.dhakaflix.app.ui.HomeViewModel
 import com.dhakaflix.app.ui.SearchViewModel
 import com.dhakaflix.app.ui.player.PlayerActivity
@@ -65,19 +71,30 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val repo = (application as DhakaFlixApp).repository
+        val app = application as DhakaFlixApp
         setContent {
             DhakaFlixTheme {
-                DhakaFlixRoot(repository = repo)
+                DhakaFlixRoot(
+                    repository = app.repository,
+                    appUpdater = app.appUpdater
+                )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        (application as DhakaFlixApp).appUpdater.triggerAutoCheckIfNeeded()
     }
 }
 
 private enum class Tab { HOME, BROWSE, SEARCH, SETTINGS }
 
 @Composable
-private fun DhakaFlixRoot(repository: MediaRepository) {
+private fun DhakaFlixRoot(
+    repository: MediaRepository,
+    appUpdater: AppUpdater
+) {
     var activeTab by remember { mutableStateOf(Tab.HOME) }
     val tabBackStack = remember { mutableStateListOf<Tab>() }
     var selectedItem by remember { mutableStateOf<MediaItem?>(null) }
@@ -85,6 +102,22 @@ private fun DhakaFlixRoot(repository: MediaRepository) {
     var browseEntries by remember { mutableStateOf<List<RemoteEntry>>(emptyList()) }
     val homeVm: HomeViewModel = viewModel(factory = HomeViewModel.Factory(repository))
     val searchVm: SearchViewModel = viewModel(factory = SearchViewModel.Factory(repository))
+    val updateState by appUpdater.state.collectAsState()
+    val context = LocalContext.current
+
+    if (
+        updateState.showPromptDialog &&
+        updateState.availableUpdate != null &&
+        (updateState.isWifiConnected || updateState.isDownloading || updateState.downloadedApkFile != null)
+    ) {
+        UpdateAvailableDialog(
+            state = updateState,
+            onDownload = { appUpdater.startDownload() },
+            onCancelDownload = { appUpdater.cancelDownload() },
+            onInstall = { appUpdater.installDownloadedApk(context) },
+            onDismiss = { appUpdater.dismissPrompt() }
+        )
+    }
 
     fun navigateToTab(target: Tab) {
         if (target == activeTab) return
@@ -174,6 +207,7 @@ private fun DhakaFlixRoot(repository: MediaRepository) {
                 Tab.SETTINGS -> SettingsScreen(
                     repository = repository,
                     searchViewModel = searchVm,
+                    appUpdater = appUpdater,
                     onSaved = {
                         homeVm.refresh()
                         searchVm.refreshMetadataForCurrentResults()
@@ -190,6 +224,179 @@ private fun DhakaFlixRoot(repository: MediaRepository) {
             }
         }
     }
+}
+
+@Composable
+private fun UpdateAvailableDialog(
+    state: UpdateUiState,
+    onDownload: () -> Unit,
+    onCancelDownload: () -> Unit,
+    onInstall: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val update = state.availableUpdate ?: return
+    val sizeLabel = AppUpdater.formatBytesMb(update.assetSizeBytes)
+    val downloadedLabel = AppUpdater.formatBytesMb(state.downloadedBytes)
+    val totalLabel = AppUpdater.formatBytesMb(state.totalBytes.takeIf { it > 0L } ?: update.assetSizeBytes)
+
+    AlertDialog(
+        onDismissRequest = {
+            if (!state.isDownloading) onDismiss()
+        },
+        containerColor = SurfaceDark,
+        titleContentColor = TextPrimary,
+        textContentColor = TextSecondary,
+        icon = {
+            Icon(
+                imageVector = Icons.Default.SystemUpdate,
+                contentDescription = null,
+                tint = NetflixRed
+            )
+        },
+        title = {
+            Text(
+                text = "Update Available (${update.tagName})",
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                val metaParts = listOfNotNull(
+                    "Current: v${state.currentVersion}",
+                    "New: ${update.tagName}",
+                    sizeLabel.takeIf { it.isNotBlank() }
+                )
+                Text(
+                    text = metaParts.joinToString(" • "),
+                    color = TextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = if (state.isWifiConnected) Icons.Default.Wifi else Icons.Default.WifiOff,
+                        contentDescription = null,
+                        tint = if (state.isWifiConnected) Color(0xFF4ADE80) else Color(0xFFF87171),
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (state.isWifiConnected) {
+                            "Connected to Wi-Fi — ready to download in-app"
+                        } else {
+                            "Wi-Fi disconnected — reconnect to download"
+                        },
+                        color = if (state.isWifiConnected) Color(0xFF4ADE80) else Color(0xFFF87171),
+                        fontSize = 12.sp
+                    )
+                }
+
+                if (update.releaseNotes.isNotBlank() && !state.isDownloading && state.downloadedApkFile == null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 140.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(CardDark)
+                            .verticalScroll(rememberScrollState())
+                            .padding(10.dp)
+                    ) {
+                        Text(
+                            text = update.releaseNotes.take(900),
+                            color = TextSecondary,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp
+                        )
+                    }
+                }
+
+                if (state.isDownloading) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (state.totalBytes > 0L) {
+                            LinearProgressIndicator(
+                                progress = { state.downloadProgress },
+                                modifier = Modifier.fillMaxWidth(),
+                                color = NetflixRed,
+                                trackColor = CardDark
+                            )
+                            val pct = (state.downloadProgress * 100f).toInt().coerceIn(0, 100)
+                            Text(
+                                text = "Downloading... $pct% ($downloadedLabel / $totalLabel)",
+                                color = TextPrimary,
+                                fontSize = 12.sp
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth(),
+                                color = NetflixRed,
+                                trackColor = CardDark
+                            )
+                            Text(
+                                text = "Downloading... $downloadedLabel",
+                                color = TextPrimary,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
+
+                state.errorMessage?.let { err ->
+                    Text(
+                        text = err,
+                        color = Color(0xFFF87171),
+                        fontSize = 12.sp
+                    )
+                }
+
+                state.statusMessage?.takeIf { state.errorMessage == null && !state.isDownloading }?.let { msg ->
+                    Text(
+                        text = msg,
+                        color = Color(0xFF4ADE80),
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            when {
+                state.isDownloading -> {
+                    OutlinedButton(onClick = onCancelDownload) {
+                        Text("Cancel Download", color = TextPrimary)
+                    }
+                }
+                state.downloadedApkFile != null -> {
+                    Button(
+                        onClick = onInstall,
+                        colors = ButtonDefaults.buttonColors(containerColor = NetflixRed)
+                    ) {
+                        Text(if (state.needsInstallPermission) "Open Permission & Install" else "Install Update")
+                    }
+                }
+                else -> {
+                    Button(
+                        onClick = onDownload,
+                        enabled = state.isWifiConnected,
+                        colors = ButtonDefaults.buttonColors(containerColor = NetflixRed)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Download,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (state.errorMessage != null) "Retry Download" else "Download Update")
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            if (!state.isDownloading) {
+                TextButton(onClick = onDismiss) {
+                    Text("Later", color = TextSecondary)
+                }
+            }
+        }
+    )
 }
 
 @Composable
@@ -1130,6 +1337,7 @@ private fun SearchResultCard(
 private fun SettingsScreen(
     repository: MediaRepository,
     searchViewModel: SearchViewModel,
+    appUpdater: AppUpdater,
     onSaved: () -> Unit,
     onFtpSwitched: () -> Unit
 ) {
@@ -1141,6 +1349,7 @@ private fun SettingsScreen(
     val activeCategories by repository.activeCategories.collectAsState()
     val indexProgress by searchViewModel.indexProgress.collectAsState()
     val indexedCount by searchViewModel.indexedCount.collectAsState()
+    val updateState by appUpdater.state.collectAsState()
 
     val presets = DhakaFlixCatalog.ftpServerPresets
     var selectedPresetId by remember(activeServer.id) { mutableStateOf(activeServer.id) }
@@ -1454,6 +1663,88 @@ private fun SettingsScreen(
             Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(6.dp))
             Text(if (indexProgress.isIndexing) "Indexing..." else "Rebuild Full Search Index")
+        }
+
+        Spacer(Modifier.height(28.dp))
+        Card(
+            colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Default.SystemUpdate,
+                        contentDescription = null,
+                        tint = NetflixRed,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "App Updates",
+                        color = TextPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "Installed version: v${updateState.currentVersion}. Updates are checked and prompted automatically when connected to Wi-Fi.",
+                    color = TextSecondary,
+                    fontSize = 12.sp
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = if (updateState.isWifiConnected) Icons.Default.Wifi else Icons.Default.WifiOff,
+                        contentDescription = null,
+                        tint = if (updateState.isWifiConnected) Color(0xFF4ADE80) else Color(0xFFF87171),
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (updateState.isWifiConnected) "Connected to Wi-Fi" else "Not on Wi-Fi (updates paused)",
+                        color = if (updateState.isWifiConnected) Color(0xFF4ADE80) else Color(0xFFF87171),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+                updateState.statusMessage?.let { msg ->
+                    Spacer(Modifier.height(6.dp))
+                    Text(text = msg, color = TextPrimary, fontSize = 12.sp)
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { scope.launch { appUpdater.checkForUpdate(manual = true) } },
+                        enabled = !updateState.isChecking && !updateState.isDownloading
+                    ) {
+                        if (updateState.isChecking) {
+                            CircularProgressIndicator(
+                                color = NetflixRed,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Checking...")
+                        } else {
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Check for Updates")
+                        }
+                    }
+                    if (updateState.availableUpdate != null && updateState.isWifiConnected) {
+                        Button(
+                            onClick = { appUpdater.reopenPrompt() },
+                            colors = ButtonDefaults.buttonColors(containerColor = NetflixRed)
+                        ) {
+                            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Download ${updateState.availableUpdate!!.tagName}")
+                        }
+                    }
+                }
+            }
         }
         Spacer(Modifier.height(20.dp))
     }

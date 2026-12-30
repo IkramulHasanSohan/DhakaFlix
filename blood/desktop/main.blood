@@ -31,6 +31,10 @@ pub enum Msg {
     FtpToggleIspConfirm(bool)
     FtpCancelSwitch
     FtpConfirmSwitch
+    CheckForUpdate
+    DownloadUpdate
+    DismissUpdatePrompt
+    OpenDownloadedUpdate
 }
 
 pub struct CategoryRow {
@@ -72,6 +76,12 @@ pub struct AppState {
     pub tmdb_api_key: str = ""
     pub preferred_player: str = "auto"
     pub status_banner: str = ""
+    pub is_wifi_connected: bool = false
+    pub available_update: Option<dhakaflix_core.UpdateInfo> = .None
+    pub update_prompt_visible: bool = false
+    pub update_download_path: Option<str> = .None
+    pub update_status: str = ""
+    pub update_error: Option<str> = .None
 }
 
 fn c_deep_black() -> ui.Color { ui.Color.from_rgb(0x0B0B0F, 1.0) }
@@ -183,6 +193,192 @@ pub fn launch_external_player(
         return "Opened with system player"
     }
     "Could not launch player — install IINA, VLC, or mpv."
+}
+
+pub fn current_desktop_platform() -> dhakaflix_core.TargetPlatform {
+    if is_windows_env() { .WindowsX64 } else { .MacOsArm64 }
+}
+
+pub fn resolve_update_download_dir() -> str needs { std.sys.Env } {
+    if is_windows_env() {
+        if std.sys.Env.var("USERPROFILE") is .Some(prof) && !prof.is_empty() {
+            return "${prof}\\Downloads"
+        }
+        return "${resolve_data_dir()}\\updates"
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        return "${home}/Downloads"
+    }
+    "${resolve_data_dir()}/updates"
+}
+
+fn run_capture(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 2_500_000_000u64,
+    }
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if !out.timed_out && out.status == (std.sys.Exit.Code { code: 0u8 }) {
+            Option.Some(out.stdout)
+        } else {
+            Option.None
+        }
+    } catch { _ => Option.None }
+}
+
+pub fn parse_wifi_device_macos(hw_ports: str) -> str {
+    let lines = hw_ports.split("\n")
+    let saw_wifi = false
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        let lower = std.text.ascii_lower_str(line)
+        if lower.contains("hardware port:") {
+            saw_wifi = lower.contains("wi-fi") || lower.contains("airport")
+        } else if saw_wifi && lower.starts_with("device:") {
+            let dev = line[7..line.len()].trim()
+            if !dev.is_empty() {
+                return dev
+            }
+        }
+    }
+    "en0"
+}
+
+pub fn parse_wifi_active_macos(ifconfig_out: str) -> bool {
+    let lower = std.text.ascii_lower_str(ifconfig_out)
+    lower.contains("status: active") && lower.contains("inet ")
+}
+
+pub fn parse_wifi_connected_windows(netsh_out: str) -> bool {
+    let lines = netsh_out.split("\n")
+    for i in 0..lines.len() {
+        let lower = std.text.ascii_lower_str(lines[i].trim())
+        if lower.contains("state") && lower.contains(": connected") && !lower.contains("disconnected") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn parse_wifi_connected_linux(nmcli_out: str) -> bool {
+    let lines = nmcli_out.split("\n")
+    for i in 0..lines.len() {
+        let lower = std.text.ascii_lower_str(lines[i].trim())
+        if lower.contains("wifi:connected") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_wifi_connected() -> bool needs { std.sys.Process } {
+    match std.os.target() {
+        .Windows => {
+            if run_capture("netsh", ["wlan", "show", "interfaces"]) is .Some(out) {
+                parse_wifi_connected_windows(out)
+            } else {
+                false
+            }
+        }
+        .MacOs => {
+            let dev = if run_capture("networksetup", ["-listallhardwareports"]) is .Some(hw) {
+                parse_wifi_device_macos(hw)
+            } else {
+                "en0"
+            }
+            if run_capture("ifconfig", [dev]) is .Some(ifc) {
+                parse_wifi_active_macos(ifc)
+            } else {
+                false
+            }
+        }
+        _ => {
+            if run_capture("nmcli", ["-t", "-f", "TYPE,STATE", "dev"]) is .Some(out) {
+                parse_wifi_connected_linux(out)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+pub fn check_for_update_with_wifi(
+    mut s: AppState,
+    wifi_connected: bool,
+    current_version: str,
+    platform: dhakaflix_core.TargetPlatform,
+    manual: bool,
+) needs { http.Client } {
+    s.is_wifi_connected = wifi_connected
+    if !wifi_connected {
+        if s.update_download_path.is_none() {
+            s.update_prompt_visible = false
+        }
+        if manual {
+            s.update_status = "Connect to a Wi-Fi network to check for and download updates."
+            s.status_banner = "Connect to Wi-Fi to check for updates"
+        }
+        return
+    }
+
+    if dhakaflix_core.check_for_update(current_version, platform) is .Some(upd) {
+        s.available_update = .Some(upd.clone())
+        s.update_prompt_visible = true
+        s.update_error = .None
+        s.update_status = "Update ${upd.tag_name} available on Wi-Fi"
+    } else {
+        s.available_update = .None
+        s.update_prompt_visible = false
+        s.update_error = .None
+        if manual {
+            s.update_status = "You're on the latest version (v${current_version})."
+            s.status_banner = "DhakaFlix is up to date"
+        }
+    }
+}
+
+pub fn download_available_update_to_dir(
+    mut s: AppState,
+    wifi_connected: bool,
+    dest_dir: str,
+) needs { http.Client, std.sys.Fs } {
+    s.is_wifi_connected = wifi_connected
+    if !wifi_connected {
+        s.update_error = .Some("Connect to a Wi-Fi network to download this update.")
+        return
+    }
+    let .Some(upd) = s.available_update.clone() else { return }
+    try { std.sys.Fs.make_dir_all(dest_dir)? } catch { _ => {} }
+    let dest_path = std.path.join(dest_dir, upd.asset_name)
+    if dhakaflix_core.download_update_to_file(upd.download_url, dest_path) is .Some(bytes) {
+        let size_lbl = dhakaflix_core.format_size_mb(bytes.to_i64())
+        s.update_download_path = .Some(dest_path.clone())
+        s.update_error = .None
+        s.update_status = "Downloaded ${upd.asset_name} (${size_lbl}) to ${dest_path}"
+        s.status_banner = "Update downloaded!"
+    } else {
+        s.update_error = .Some("Failed to download update. Verify your Wi-Fi connection and click Retry.")
+    }
+}
+
+fn reveal_downloaded_file(path: str) -> str needs { std.sys.Process } {
+    if is_windows_env() {
+        if try_spawn("explorer.exe", ["/select,${path}"]) {
+            return "Opened update in File Explorer"
+        }
+    }
+    if try_spawn("open", ["-R", path.clone()]) {
+        return "Revealed update in Finder"
+    }
+    if try_spawn("xdg-open", [path.clone()]) {
+        return "Opened update archive"
+    }
+    "Saved to ${path}"
 }
 
 fn load_cached_server_categories(db_path: str, server: dhakaflix_core.FtpServerPreset) -> Vec<dhakaflix_core.CategoryConfig> needs { std.sys.Fs } {
@@ -651,6 +847,23 @@ pub fn on_message(
                 ts,
             )
             s.status_banner = "Switched to ${target.name} (${s.active_categories.len()} categories)"
+        }
+        .CheckForUpdate => {
+            let wifi = is_wifi_connected()
+            check_for_update_with_wifi(mut s, wifi, dhakaflix_core.APP_VERSION, current_desktop_platform(), true)
+        }
+        .DownloadUpdate => {
+            let wifi = is_wifi_connected()
+            let dest_dir = resolve_update_download_dir()
+            download_available_update_to_dir(mut s, wifi, dest_dir)
+        }
+        .DismissUpdatePrompt => {
+            s.update_prompt_visible = false
+        }
+        .OpenDownloadedUpdate => {
+            if s.update_download_path is .Some(p) {
+                s.status_banner = reveal_downloaded_file(p)
+            }
         }
     }
 }
@@ -1273,6 +1486,87 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
                 v.text("idx_desc", "${s.indexed_count} titles indexed locally for ${active_srv.name} • DB: ${s.db_path}", muted_st)
                 draw_pill_button(mut v, "settings_reindex", "Rebuild Full Search Index", false, .ReindexCatalog)
             }
+
+            v.col("upd_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+                v.text("upd_hdr", "App Updates (Wi-Fi)", hdr_st)
+                v.text("upd_ver", "Installed version: v${dhakaflix_core.APP_VERSION}. Updates are checked and prompted automatically when connected to Wi-Fi.", muted_st)
+                let wifi_txt = if s.is_wifi_connected { "Connected to Wi-Fi" } else { "Not on Wi-Fi (auto-updates paused)" }
+                let wifi_st = if s.is_wifi_connected { green_st } else { red_st }
+                v.text("upd_wifi", wifi_txt, wifi_st)
+                if !s.update_status.is_empty() {
+                    v.text("upd_stat", s.update_status, sub_st)
+                }
+                if s.update_error is .Some(err) {
+                    v.text("upd_err", err, red_st)
+                }
+                v.row("upd_btns", ui.Box { w: .Hug, h: .Hug, gap: 10.0 }) { mut v =>
+                    draw_pill_button(mut v, "btn_chk_upd", "Check for Updates", false, .CheckForUpdate)
+                    if s.available_update is .Some(upd) {
+                        if s.update_download_path is .Some(_) {
+                            draw_pill_button(mut v, "btn_open_upd_s", "Open Downloaded Update", true, .OpenDownloadedUpdate)
+                        } else if s.is_wifi_connected {
+                            draw_pill_button(mut v, "btn_dl_upd_s", "Download ${upd.tag_name}", true, .DownloadUpdate)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_update_banner(s: AppState, mut v: ui.View<Msg>) {
+    if !s.update_prompt_visible { return }
+    let .Some(upd) = s.available_update else { return }
+
+    let banner_st = v.style(ui.Style {
+        bg: .Some(c_surface()),
+        border_w: 1.5,
+        border: .Some(c_red()),
+        radius: 10.0,
+        pad: ui.Insets.xy(16.0, 12.0),
+    })
+    let hdr_st = v.style(ui.Style {
+        color: .Some(c_text()),
+        font: ui.Font.sized(14.0, ui.FACE_BOLD),
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(c_muted()),
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+    })
+    let green_st = v.style(ui.Style {
+        color: .Some(c_green()),
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+    })
+    let red_st = v.style(ui.Style {
+        color: .Some(c_red()),
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+    })
+
+    let size_lbl = dhakaflix_core.format_size_mb(upd.asset_size_bytes)
+    let size_part = if size_lbl.is_empty() { "" } else { " • ${size_lbl}" }
+
+    v.col("upd_banner_wrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
+        v.row("upd_banner", ui.Box { w: .Fill, h: .Hug, gap: 14.0, align: .Center, style: banner_st }) { mut v =>
+            v.col("upd_banner_info", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.text("upd_b_title", "New Update Available: ${upd.tag_name} (Current: v${dhakaflix_core.APP_VERSION}${size_part})", hdr_st)
+                if s.update_download_path is .Some(path) {
+                    v.text("upd_b_done", "Downloaded to ${path}", green_st)
+                } else if s.update_error is .Some(err) {
+                    v.text("upd_b_err", err, red_st)
+                } else {
+                    v.text("upd_b_sub", "Connected to Wi-Fi — click Download Update to download ${upd.asset_name} inside the app.", muted_st)
+                }
+            }
+            v.row("upd_banner_btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                if s.update_download_path is .Some(_) {
+                    draw_pill_button(mut v, "upd_b_open", "Open Update", true, .OpenDownloadedUpdate)
+                    draw_pill_button(mut v, "upd_b_dismiss", "Dismiss", false, .DismissUpdatePrompt)
+                } else {
+                    let dl_lbl = if s.update_error.is_some() { "Retry Download" } else { "Download Update" }
+                    draw_pill_button(mut v, "upd_b_dl", dl_lbl, true, .DownloadUpdate)
+                    draw_pill_button(mut v, "upd_b_later", "Later", false, .DismissUpdatePrompt)
+                }
+            }
         }
     }
 }
@@ -1282,6 +1576,7 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         v.key(.Escape, ui.Mods {}, .GoBack)
         draw_topbar(s, mut v)
+        draw_update_banner(s, mut v)
         if s.selected_item is .Some(item) {
             draw_detail(s, item.clone(), mut v)
         } else {
@@ -1307,6 +1602,8 @@ pub fn main() -> u8 {
         try { std.sys.Fs.make_dir_all(data_dir)? } catch { _ => {} }
         let db_path = std.path.join(data_dir, "dhakaflix.db")
         let state = init_state(db_path)
+        let wifi = is_wifi_connected()
+        check_for_update_with_wifi(mut state, wifi, dhakaflix_core.APP_VERSION, current_desktop_platform(), false)
         refresh_home_state(mut state)
         ui.app.run(
             "DhakaFlix",

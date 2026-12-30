@@ -190,6 +190,12 @@ jobs:
           VERSION_NAME: ${{ needs.resolve-version.outputs.version_name }}
           VERSION_CODE: ${{ needs.resolve-version.outputs.version_code }}
         run: |
+          cat > core/version.blood << EOF
+          namespace dhakaflix_core
+
+          /// Current DhakaFlix application version. Stamped from release tag ${TAG_NAME}.
+          pub const APP_VERSION: str = "${VERSION_NAME}"
+          EOF
           blood check dhakaflix_core dhakaflix_desktop
           blood test dhakaflix_core dhakaflix_desktop
 
@@ -296,7 +302,10 @@ jobs:
         shell: pwsh
         env:
           TAG_NAME: ${{ needs.resolve-version.outputs.tag_name }}
+          VERSION_NAME: ${{ needs.resolve-version.outputs.version_name }}
         run: |
+          $verContent = "namespace dhakaflix_core`n`npub const APP_VERSION: str = `"$env:VERSION_NAME`"`n"
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "core\version.blood"), $verContent)
           blood check dhakaflix_core dhakaflix_desktop
           blood test dhakaflix_core dhakaflix_desktop
 
